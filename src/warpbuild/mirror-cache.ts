@@ -53,6 +53,7 @@ interface Plan {
   repoKey: string
   refKey: string
   baseUploadUrl?: string // cold-build only
+  seededTip?: string // shallow-seeded only: the commit the restored snapshot holds
 }
 let plan: Plan = {mode: 'off', repoKey: '', refKey: ''}
 
@@ -275,28 +276,47 @@ async function setupShallow(
     plan = {mode: 'shallow-cold', repoKey, refKey}
     return 'shallow-cold'
   }
-  await seedShallowPack(settings.repositoryPath, lookup.pack.url)
+  const seededTip = await seedShallowPack(
+    settings.repositoryPath,
+    lookup.pack.url
+  )
   core.info('Seeded shallow snapshot; the GitHub fetch will be a depth-1 delta')
-  plan = {mode: 'shallow-seeded', repoKey, refKey}
+  plan = {mode: 'shallow-seeded', repoKey, refKey, seededTip}
   return 'shallow-seeded'
 }
 
 // Restore a cached shallow snapshot: drop its pack into the object store and index it in place
 // (git pairs .pack/.idx by basename), then mark the pack's lone commit as the shallow boundary
 // and anchor it to a ref so git advertises it as a `have` for the delta fetch.
-async function seedShallowPack(repoPath: string, url: string): Promise<void> {
+async function seedShallowPack(repoPath: string, url: string): Promise<string> {
   const gitDir = path.join(repoPath, '.git')
-  const packPath = path.join(
+  const packBase = path.join(
     gitDir,
     'objects',
     'pack',
-    `wb-shallow-${crypto.randomBytes(12).toString('hex')}.pack`
+    `wb-shallow-${crypto.randomBytes(12).toString('hex')}`
   )
-  await downloadTo(url, packPath, 'shallow')
-  await exec.exec('git', ['-C', repoPath, 'index-pack', packPath])
-  const tip = await deriveShallowTip(repoPath)
-  await fs.promises.writeFile(path.join(gitDir, 'shallow'), `${tip}\n`)
-  await exec.exec('git', ['-C', repoPath, 'update-ref', SHALLOW_BASE_REF, tip])
+  const packPath = `${packBase}.pack`
+  try {
+    await downloadTo(url, packPath, 'shallow')
+    await exec.exec('git', ['-C', repoPath, 'index-pack', packPath])
+    const tip = await deriveShallowTip(repoPath)
+    await fs.promises.writeFile(path.join(gitDir, 'shallow'), `${tip}\n`)
+    await exec.exec('git', [
+      '-C',
+      repoPath,
+      'update-ref',
+      SHALLOW_BASE_REF,
+      tip
+    ])
+    return tip
+  } catch (error) {
+    // The standard checkout that follows must not inherit an unusable pack.
+    for (const ext of ['.pack', '.idx', '.rev']) {
+      await fs.promises.rm(`${packBase}${ext}`, {force: true})
+    }
+    throw error
+  }
 }
 
 // The cached snapshot pack holds exactly one commit — the tip. Return it (what we write to
@@ -567,6 +587,13 @@ async function uploadShallowSnapshot(
   if (!plan.refKey) {
     return // tag / detached HEAD: nothing to key on
   }
+  if (plan.seededTip && plan.seededTip === settings.commit) {
+    // Replacing the pack with the same commit only disturbs jobs that are downloading it.
+    core.info(
+      'Cached shallow snapshot is already at this commit; upload skipped'
+    )
+    return
+  }
   const grant = await api.requestShallowUpload(plan.repoKey, plan.refKey)
   if (grant.kind !== 'grant') {
     core.info(`Shallow snapshot upload skipped (${grant.kind})`)
@@ -603,7 +630,34 @@ async function uploadShallowSnapshot(
 // Download a presigned GET to dest with concurrent HTTP range requests, so the base bundle
 // (tens/hundreds of MiB) transfers at link rate instead of the single-stream ~15 MB/s ceiling.
 // Falls back to a single stream when the server doesn't support ranges.
-async function downloadTo(
+//
+// Branch bundles and shallow packs are overwritten in place, so the object can be replaced while
+// its ranges are being fetched. Every range is pinned to the version the first response named
+// (If-Match on its ETag); if the object changes, the download starts over once with the new one.
+export async function downloadTo(
+  url: string,
+  dest: string,
+  what: string
+): Promise<void> {
+  try {
+    await downloadVersion(url, dest, what)
+  } catch (error) {
+    if (!(error instanceof ObjectChangedError)) {
+      throw error
+    }
+    core.info(`Mirror download [${what}]: ${error.message}; starting over`)
+    await downloadVersion(url, dest, what)
+  }
+}
+
+class ObjectChangedError extends Error {
+  constructor(detail: string) {
+    super(`the cached object was replaced during the download (${detail})`)
+    this.name = 'ObjectChangedError'
+  }
+}
+
+async function downloadVersion(
   url: string,
   dest: string,
   what: string
@@ -615,8 +669,8 @@ async function downloadTo(
     keepAlive: true
   })
   try {
-    const total = await probeRangeSize(http, url)
-    if (total === null) {
+    const probe = await probeRange(http, url)
+    if (probe === null) {
       await downloadSingleStream(http, url, dest)
       const bytes = (await fs.promises.stat(dest)).size
       core.info(
@@ -624,6 +678,7 @@ async function downloadTo(
       )
       return
     }
+    const {total, etag} = probe
     const segments: Array<[number, number]> = []
     for (let off = 0; off < total; off += SEGMENT_SIZE) {
       segments.push([off, Math.min(SEGMENT_SIZE, total - off)])
@@ -639,7 +694,7 @@ async function downloadTo(
             return
           }
           const [offset, count] = segments[i]
-          const buf = await downloadSegment(http, url, offset, count)
+          const buf = await downloadSegment(http, url, offset, count, etag)
           await fh.write(buf, 0, count, offset)
         }
       }
@@ -669,11 +724,12 @@ function fmtElapsed(startedMs: number, bytes: number): string {
   return `${secs.toFixed(2)}s (${rate} MB/s)`
 }
 
-// GET bytes=0-0 to learn the total size and confirm range support; null → not supported.
-async function probeRangeSize(
+// GET bytes=0-0 to learn the total size and the object's version, and to confirm range support;
+// null → not supported.
+async function probeRange(
   http: HttpClient,
   url: string
-): Promise<number | null> {
+): Promise<{total: number; etag: string | undefined} | null> {
   const res = await http.get(url, {Range: 'bytes=0-0'})
   if (res.message.statusCode !== 206) {
     res.message.destroy() // no range support; don't read a full 200 body into memory
@@ -684,7 +740,11 @@ async function probeRangeSize(
   const match =
     typeof contentRange === 'string' ? contentRange.match(/\/(\d+)\s*$/) : null
   const total = match ? parseInt(match[1], 10) : NaN
-  return Number.isFinite(total) && total > 0 ? total : null
+  if (!Number.isFinite(total) || total <= 0) {
+    return null
+  }
+  const etag = res.message.headers['etag']
+  return {total, etag: typeof etag === 'string' && etag ? etag : undefined}
 }
 
 // One range GET with retries over the shared keep-alive client; returns exactly `count` bytes.
@@ -692,14 +752,23 @@ async function downloadSegment(
   http: HttpClient,
   url: string,
   offset: number,
-  count: number
+  count: number,
+  etag: string | undefined
 ): Promise<Buffer> {
+  const headers: {[name: string]: string} = {
+    Range: `bytes=${offset}-${offset + count - 1}`
+  }
+  if (etag) {
+    headers['If-Match'] = etag
+  }
   let lastErr: unknown
   for (let attempt = 0; attempt <= SEGMENT_RETRIES; attempt++) {
     try {
-      const res = await http.get(url, {
-        Range: `bytes=${offset}-${offset + count - 1}`
-      })
+      const res = await http.get(url, headers)
+      if (res.message.statusCode === 412) {
+        await res.readBody()
+        throw new ObjectChangedError(`range at ${offset} answered 412`)
+      }
       if (res.message.statusCode !== 206) {
         await res.readBody() // drain before retrying so the socket is reusable
         throw new Error(`range GET answered ${res.message.statusCode}`)
@@ -713,6 +782,9 @@ async function downloadSegment(
       }
       return buf
     } catch (error) {
+      if (error instanceof ObjectChangedError) {
+        throw error // retrying the same range cannot succeed; the caller starts over
+      }
       lastErr = error
     }
   }
