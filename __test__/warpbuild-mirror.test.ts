@@ -6,12 +6,16 @@ import {
   afterEach,
   afterAll
 } from '@jest/globals'
+import * as crypto from 'crypto'
 import * as fs from 'fs'
+import * as http from 'http'
+import {AddressInfo} from 'net'
 import * as os from 'os'
 import * as path from 'path'
 import {
   SKIP_NOT_WARPBUILD,
   computeRefKey,
+  downloadTo,
   getMirrorCacheSkipReason,
   resetGitObjects
 } from '../src/warpbuild/mirror-cache.js'
@@ -280,6 +284,94 @@ describe('warpbuild mirror cache', () => {
       expect((await requestBranchUpload('123', 'main', SHA)).kind).toBe(
         'disabled'
       )
+    })
+  })
+
+  // The cached pack is overwritten in place, so it can be replaced while its ranges are fetched.
+  describe('downloadTo against an object that is replaced', () => {
+    const SIZE = 10 * 1024 * 1024 // three 4 MiB ranges
+    let server: http.Server
+    let url: string
+    let versions: Buffer[]
+    let current: number
+    let replaceAfterRanges: number[]
+    let rangesServed: number
+    let pinned: boolean
+    let tmpDir: string
+
+    const etagOf = (body: Buffer): string =>
+      `"${crypto.createHash('md5').update(body).digest('hex')}"`
+
+    beforeEach(async () => {
+      versions = [crypto.randomBytes(SIZE), crypto.randomBytes(SIZE - 1000)]
+      current = 0
+      replaceAfterRanges = []
+      rangesServed = 0
+      pinned = true
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-download-test-'))
+      server = http.createServer((req, res) => {
+        const body = versions[current]
+        const range = /bytes=(\d+)-(\d+)/.exec(req.headers['range'] ?? '')
+        if (!range) {
+          res.writeHead(400).end()
+          return
+        }
+        const ifMatch = req.headers['if-match']
+        if (pinned && ifMatch && ifMatch !== etagOf(body)) {
+          res.writeHead(412).end()
+          return
+        }
+        const start = Number(range[1])
+        const end = Math.min(Number(range[2]), body.length - 1)
+        if (start >= body.length) {
+          res.writeHead(416).end()
+          return
+        }
+        res.writeHead(206, {
+          'content-range': `bytes ${start}-${end}/${body.length}`,
+          'content-length': String(end - start + 1),
+          ...(pinned ? {etag: etagOf(body)} : {})
+        })
+        res.end(body.subarray(start, end + 1))
+        if (end > 0 && replaceAfterRanges.includes(++rangesServed)) {
+          current = (current + 1) % versions.length
+        }
+      })
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+      url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/tip.pack`
+    })
+
+    afterEach(async () => {
+      await new Promise(resolve => server.close(resolve))
+      fs.rmSync(tmpDir, {recursive: true, force: true})
+    })
+
+    it('downloads an unchanged object intact', async () => {
+      const dest = path.join(tmpDir, 'pack')
+      await downloadTo(url, dest, 'test')
+      expect(fs.readFileSync(dest).equals(versions[0])).toBe(true)
+    })
+
+    it('starts over and returns the new object when it is replaced mid-download', async () => {
+      replaceAfterRanges = [1]
+      const dest = path.join(tmpDir, 'pack')
+      await downloadTo(url, dest, 'test')
+      expect(fs.readFileSync(dest).equals(versions[1])).toBe(true)
+    })
+
+    it('fails instead of returning mixed bytes when the object keeps changing', async () => {
+      replaceAfterRanges = [1, 2, 3, 4, 5, 6]
+      const dest = path.join(tmpDir, 'pack')
+      await expect(downloadTo(url, dest, 'test')).rejects.toThrow(
+        /replaced during the download/
+      )
+    })
+
+    it('still downloads from a server that sends no ETag', async () => {
+      pinned = false
+      const dest = path.join(tmpDir, 'pack')
+      await downloadTo(url, dest, 'test')
+      expect(fs.readFileSync(dest).equals(versions[0])).toBe(true)
     })
   })
 })

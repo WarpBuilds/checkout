@@ -1,0 +1,85 @@
+name: Test WarpBuild mirror
+
+# The other test workflows run on GitHub-hosted runners, where the mirror cache is off. This one
+# runs on WarpBuild runners, so a checkout goes through the mirror: "warm" fills the cache for this
+# branch and "verify" must then be seeded from it. Every checkout is compared with one made by
+# actions/checkout.
+#
+# Push only: a pull_request job may restore from the mirror but never write it, so it could not
+# fill the cache that "verify" expects.
+
+on:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  warm:
+    name: warm (${{ matrix.os }}, depth ${{ matrix.depth }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux-x64, linux-arm64, macos, windows]
+        depth: [1, 0]
+        include:
+          - {os: linux-x64, runner: warp-ubuntu-latest-x64-2x}
+          - {os: linux-arm64, runner: warp-ubuntu-latest-arm64-2x}
+          - {os: macos, runner: warp-macos-14-arm64-6x}
+          - {os: windows, runner: warp-windows-latest-x64-4x}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      # Clone this repo
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Checkout with this action
+        id: co
+        uses: ./
+        with:
+          path: co
+          fetch-depth: ${{ matrix.depth }}
+      - name: Checkout reference
+        uses: actions/checkout@v7
+        with:
+          path: ref
+          fetch-depth: ${{ matrix.depth }}
+      - name: Verify against reference
+        shell: bash
+        run: __test__/verify-warpbuild-mirror.sh "${{ steps.co.outputs.cache-hit }}"
+
+  verify:
+    name: verify (${{ matrix.os }}, depth ${{ matrix.depth }})
+    needs: warm
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux-x64, linux-arm64, macos, windows]
+        depth: [1, 0]
+        include:
+          - {os: linux-x64, runner: warp-ubuntu-latest-x64-2x}
+          - {os: linux-arm64, runner: warp-ubuntu-latest-arm64-2x}
+          - {os: macos, runner: warp-macos-14-arm64-6x}
+          - {os: windows, runner: warp-windows-latest-x64-4x}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      # Clone this repo
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Checkout with this action
+        id: co
+        uses: ./
+        with:
+          path: co
+          fetch-depth: ${{ matrix.depth }}
+      - name: Checkout reference
+        uses: actions/checkout@v7
+        with:
+          path: ref
+          fetch-depth: ${{ matrix.depth }}
+      - name: Verify against reference
+        shell: bash
+        run: __test__/verify-warpbuild-mirror.sh "${{ steps.co.outputs.cache-hit }}" ${{ matrix.depth == 1 && '--expect-hit' || '' }}

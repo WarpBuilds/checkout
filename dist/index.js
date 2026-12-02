@@ -42345,9 +42345,9 @@ async function setupShallow(settings, repoKey, refKey) {
         plan = { mode: 'shallow-cold', repoKey, refKey };
         return 'shallow-cold';
     }
-    await seedShallowPack(settings.repositoryPath, lookup.pack.url);
+    const seededTip = await seedShallowPack(settings.repositoryPath, lookup.pack.url);
     info('Seeded shallow snapshot; the GitHub fetch will be a depth-1 delta');
-    plan = { mode: 'shallow-seeded', repoKey, refKey };
+    plan = { mode: 'shallow-seeded', repoKey, refKey, seededTip };
     return 'shallow-seeded';
 }
 // Restore a cached shallow snapshot: drop its pack into the object store and index it in place
@@ -42355,12 +42355,29 @@ async function setupShallow(settings, repoKey, refKey) {
 // and anchor it to a ref so git advertises it as a `have` for the delta fetch.
 async function seedShallowPack(repoPath, url) {
     const gitDir = external_path_namespaceObject.join(repoPath, '.git');
-    const packPath = external_path_namespaceObject.join(gitDir, 'objects', 'pack', `wb-shallow-${external_crypto_namespaceObject.randomBytes(12).toString('hex')}.pack`);
-    await downloadTo(url, packPath, 'shallow');
-    await exec_exec('git', ['-C', repoPath, 'index-pack', packPath]);
-    const tip = await deriveShallowTip(repoPath);
-    await external_fs_namespaceObject.promises.writeFile(external_path_namespaceObject.join(gitDir, 'shallow'), `${tip}\n`);
-    await exec_exec('git', ['-C', repoPath, 'update-ref', SHALLOW_BASE_REF, tip]);
+    const packBase = external_path_namespaceObject.join(gitDir, 'objects', 'pack', `wb-shallow-${external_crypto_namespaceObject.randomBytes(12).toString('hex')}`);
+    const packPath = `${packBase}.pack`;
+    try {
+        await downloadTo(url, packPath, 'shallow');
+        await exec_exec('git', ['-C', repoPath, 'index-pack', packPath]);
+        const tip = await deriveShallowTip(repoPath);
+        await external_fs_namespaceObject.promises.writeFile(external_path_namespaceObject.join(gitDir, 'shallow'), `${tip}\n`);
+        await exec_exec('git', [
+            '-C',
+            repoPath,
+            'update-ref',
+            SHALLOW_BASE_REF,
+            tip
+        ]);
+        return tip;
+    }
+    catch (error) {
+        // The standard checkout that follows must not inherit an unusable pack.
+        for (const ext of ['.pack', '.idx', '.rev']) {
+            await external_fs_namespaceObject.promises.rm(`${packBase}${ext}`, { force: true });
+        }
+        throw error;
+    }
 }
 // The cached snapshot pack holds exactly one commit — the tip. Return it (what we write to
 // .git/shallow and anchor). Throws if the pack isn't a clean single-commit depth-1 snapshot.
@@ -42593,6 +42610,11 @@ async function uploadShallowSnapshot(settings) {
     if (!plan.refKey) {
         return; // tag / detached HEAD: nothing to key on
     }
+    if (plan.seededTip && plan.seededTip === settings.commit) {
+        // Replacing the pack with the same commit only disturbs jobs that are downloading it.
+        info('Cached shallow snapshot is already at this commit; upload skipped');
+        return;
+    }
     const grant = await requestShallowUpload(plan.repoKey, plan.refKey);
     if (grant.kind !== 'grant') {
         info(`Shallow snapshot upload skipped (${grant.kind})`);
@@ -42623,7 +42645,29 @@ async function uploadShallowSnapshot(settings) {
 // Download a presigned GET to dest with concurrent HTTP range requests, so the base bundle
 // (tens/hundreds of MiB) transfers at link rate instead of the single-stream ~15 MB/s ceiling.
 // Falls back to a single stream when the server doesn't support ranges.
+//
+// Branch bundles and shallow packs are overwritten in place, so the object can be replaced while
+// its ranges are being fetched. Every range is pinned to the version the first response named
+// (If-Match on its ETag); if the object changes, the download starts over once with the new one.
 async function downloadTo(url, dest, what) {
+    try {
+        await downloadVersion(url, dest, what);
+    }
+    catch (error) {
+        if (!(error instanceof ObjectChangedError)) {
+            throw error;
+        }
+        info(`Mirror download [${what}]: ${error.message}; starting over`);
+        await downloadVersion(url, dest, what);
+    }
+}
+class ObjectChangedError extends Error {
+    constructor(detail) {
+        super(`the cached object was replaced during the download (${detail})`);
+        this.name = 'ObjectChangedError';
+    }
+}
+async function downloadVersion(url, dest, what) {
     const started = Date.now();
     // Keep-alive http.Agent (like WarpBuilds/cache) — real parallel sockets; bare fetch under-parallelizes.
     const http = new lib_HttpClient('warpbuild-checkout-mirror', undefined, {
@@ -42631,13 +42675,14 @@ async function downloadTo(url, dest, what) {
         keepAlive: true
     });
     try {
-        const total = await probeRangeSize(http, url);
-        if (total === null) {
+        const probe = await probeRange(http, url);
+        if (probe === null) {
             await downloadSingleStream(http, url, dest);
             const bytes = (await external_fs_namespaceObject.promises.stat(dest)).size;
             info(`Mirror download [${what}]: ${fmtSize(bytes)} single-stream, no range support, ${fmtElapsed(started, bytes)}`);
             return;
         }
+        const { total, etag } = probe;
         const segments = [];
         for (let off = 0; off < total; off += SEGMENT_SIZE) {
             segments.push([off, Math.min(SEGMENT_SIZE, total - off)]);
@@ -42653,7 +42698,7 @@ async function downloadTo(url, dest, what) {
                         return;
                     }
                     const [offset, count] = segments[i];
-                    const buf = await downloadSegment(http, url, offset, count);
+                    const buf = await downloadSegment(http, url, offset, count, etag);
                     await fh.write(buf, 0, count, offset);
                 }
             };
@@ -42681,8 +42726,9 @@ function fmtElapsed(startedMs, bytes) {
     const rate = secs > 0 ? (bytes / 1e6 / secs).toFixed(1) : 'n/a';
     return `${secs.toFixed(2)}s (${rate} MB/s)`;
 }
-// GET bytes=0-0 to learn the total size and confirm range support; null → not supported.
-async function probeRangeSize(http, url) {
+// GET bytes=0-0 to learn the total size and the object's version, and to confirm range support;
+// null → not supported.
+async function probeRange(http, url) {
     const res = await http.get(url, { Range: 'bytes=0-0' });
     if (res.message.statusCode !== 206) {
         res.message.destroy(); // no range support; don't read a full 200 body into memory
@@ -42692,16 +42738,28 @@ async function probeRangeSize(http, url) {
     const contentRange = res.message.headers['content-range'];
     const match = typeof contentRange === 'string' ? contentRange.match(/\/(\d+)\s*$/) : null;
     const total = match ? parseInt(match[1], 10) : NaN;
-    return Number.isFinite(total) && total > 0 ? total : null;
+    if (!Number.isFinite(total) || total <= 0) {
+        return null;
+    }
+    const etag = res.message.headers['etag'];
+    return { total, etag: typeof etag === 'string' && etag ? etag : undefined };
 }
 // One range GET with retries over the shared keep-alive client; returns exactly `count` bytes.
-async function downloadSegment(http, url, offset, count) {
+async function downloadSegment(http, url, offset, count, etag) {
+    const headers = {
+        Range: `bytes=${offset}-${offset + count - 1}`
+    };
+    if (etag) {
+        headers['If-Match'] = etag;
+    }
     let lastErr;
     for (let attempt = 0; attempt <= SEGMENT_RETRIES; attempt++) {
         try {
-            const res = await http.get(url, {
-                Range: `bytes=${offset}-${offset + count - 1}`
-            });
+            const res = await http.get(url, headers);
+            if (res.message.statusCode === 412) {
+                await res.readBody();
+                throw new ObjectChangedError(`range at ${offset} answered 412`);
+            }
             if (res.message.statusCode !== 206) {
                 await res.readBody(); // drain before retrying so the socket is reusable
                 throw new Error(`range GET answered ${res.message.statusCode}`);
@@ -42716,6 +42774,9 @@ async function downloadSegment(http, url, offset, count) {
             return buf;
         }
         catch (error) {
+            if (error instanceof ObjectChangedError) {
+                throw error; // retrying the same range cannot succeed; the caller starts over
+            }
             lastErr = error;
         }
     }
