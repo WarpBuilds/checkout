@@ -35245,6 +35245,14 @@ const SshKeyPath = getState('sshKeyPath');
  */
 const SshKnownHostsPath = getState('sshKnownHostsPath');
 /**
+ * The list of kept file times for the POST action. The value is empty during the MAIN action.
+ */
+const FileTimesListPath = getState('fileTimesListPath');
+/**
+ * The job id that wrote the list of kept file times. The value is empty during the MAIN action.
+ */
+const FileTimesJobId = getState('fileTimesJobId');
+/**
  * Save the repository path so the POST action can retrieve the value.
  */
 function setRepositoryPath(repositoryPath) {
@@ -35267,6 +35275,13 @@ function setSshKnownHostsPath(sshKnownHostsPath) {
  */
 function setSafeDirectory() {
     saveState('setSafeDirectory', 'true');
+}
+/**
+ * Save the list of kept file times so the POST action can seal it.
+ */
+function setFileTimes(listPath, jobId) {
+    saveState('fileTimesListPath', listPath);
+    saveState('fileTimesJobId', jobId);
 }
 // Publish a variable so that when the POST action runs, it can determine it should run the cleanup logic.
 // This is necessary since we don't have a separate entry point.
@@ -36110,6 +36125,18 @@ class GitCommandManager {
         }
         throw new Error('Unexpected output when retrieving default branch');
     }
+    async getEffectiveConfig(pattern) {
+        // No scope flag: the values from all config files, as git applies them.
+        const output = await this.execGit(['config', '--get-regexp', pattern], true, true);
+        // Exit code 1 means that no key matches.
+        if (output.exitCode === 1) {
+            return '';
+        }
+        if (output.exitCode !== 0) {
+            throw new Error(`git config failed with exit code ${output.exitCode}`);
+        }
+        return output.stdout;
+    }
     async getSubmoduleConfigPaths(recursive) {
         // Get submodule config file paths.
         // Use `--show-origin` to get the config file path for each submodule.
@@ -36150,6 +36177,26 @@ class GitCommandManager {
         const output = await this.execGit(args, false, silent);
         return output.stdout;
     }
+    async lsTree(treeish, maxEntries) {
+        // Decode once at the end: a chunk can end inside a multi-byte character. Past maxEntries,
+        // drop the rest of the output, so that a huge tree costs no memory.
+        const chunks = [];
+        let entries = 0;
+        await this.execGit(['ls-tree', '-r', '-t', '-z', treeish], false, true, {
+            stdout: (data) => {
+                if (entries > maxEntries) {
+                    return;
+                }
+                for (let i = data.indexOf(0); i >= 0; i = data.indexOf(0, i + 1)) {
+                    entries++;
+                }
+                chunks.push(data);
+            }
+        });
+        return entries > maxEntries
+            ? undefined
+            : Buffer.concat(chunks).toString('utf8');
+    }
     async remoteAdd(remoteName, remoteUrl) {
         await this.execGit(['remote', 'add', remoteName, remoteUrl]);
     }
@@ -36162,8 +36209,8 @@ class GitCommandManager {
      * @param {string} ref  For example: 'refs/heads/main' or '/refs/tags/v1'
      * @returns {Promise<string>}
      */
-    async revParse(ref) {
-        const output = await this.execGit(['rev-parse', ref]);
+    async revParse(ref, silent = false) {
+        const output = await this.execGit(['rev-parse', ref], false, silent);
         return output.stdout.trim();
     }
     setEnvironmentVariable(name, value) {
@@ -36285,6 +36332,10 @@ class GitCommandManager {
             .trim()
             .split('\n')
             .filter(key => key.trim());
+    }
+    async tryRefreshIndex() {
+        const output = await this.execGit(['update-index', '-q', '--refresh'], true);
+        return output.exitCode === 0;
     }
     async tryReset() {
         const output = await this.execGit(['reset', '--hard', 'HEAD'], true);
@@ -42010,6 +42061,693 @@ function ref_helper_select(obj, path) {
     return ref_helper_select(obj[key], path.substr(i + 1));
 }
 
+;// CONCATENATED MODULE: ./src/warpbuild/file-times.ts
+/* eslint-disable i18n-text/no-en, import/no-unresolved -- upstream conventions; no TS import resolver configured */
+
+
+
+
+
+
+// Kept file times. A fresh checkout gives every file a new time, so build tools that compare
+// file times build all the code again, also when the build output of the last job is on the
+// Warp Drive. After the checkout, a path whose content did not change since the job that saved
+// the drive gets back the time it had in that job. Every other path gets a new time that is later
+// than every time the drive has seen. The post step seals the list and drops each path that the
+// job changed. An old time is used only from a sealed list of the job that saved the drive, with
+// the same checkout salt. Best effort: no error reaches the caller.
+const LIST_VERSION = 1;
+const LIST_FOLDER = 'checkout-file-times';
+// Not documented for customers: let tests run before the runner writes the state folder and the
+// boot copy.
+const STATE_DIR_ENV = 'WARPBUILD_CHECKOUT_STATE_DIR';
+const BOOT_ID_FILE_ENV = 'WARPBUILD_CHECKOUT_BOOT_ID_FILE';
+const DEFAULT_STATE_DIRS = {
+    linux: '/run/warpbuild-sticky-disk/.warpbuild',
+    darwin: '/Volumes/warpdisk/.warpbuild'
+};
+// The start script writes the boot copy at each boot, on a file system that starts empty.
+const DEFAULT_BOOT_ID_FILES = {
+    linux: '/run/warpbuild-job-id',
+    darwin: '/var/run/warpbuild-job-id'
+};
+// A larger tree could make the pass run out of memory, and no catch stops that.
+const MAX_TREE_ENTRIES = 400_000;
+const MAX_ID_BYTES = 256;
+const MAX_LIST_BYTES = 64 * 1024 * 1024;
+const MAX_ATTRIBUTES_BYTES = 1024 * 1024;
+// Up to MAX_FUTURE_MS ahead, the pass waits for a new time. Further ahead, it skips the job and
+// keeps the list's high water until the clock passes it: a lower high water after a real clock
+// fault can keep a stale output for ever. Only a broken or hostile writer puts a time more than
+// MAX_TRUSTED_FUTURE_MS ahead; such a list is dropped.
+const MAX_FUTURE_MS = 5000;
+const MAX_TRUSTED_FUTURE_MS = 30 * 24 * 60 * 60 * 1000;
+// The longest wait: a new time 5 s ahead, plus one second on a whole-second file system.
+const MAX_WAIT_MS = 6000;
+const NS_PER_S = 1000000000n;
+const ROOT = '.';
+const TREE = '040000';
+const SYMLINK = '120000';
+const GITLINK = '160000';
+// What a name that is not valid UTF-8 becomes after decoding.
+const REPLACEMENT_CHARACTER = String.fromCharCode(0xfffd);
+// Config that changes the bytes that git writes for an object.
+const SALT_CONFIG = '^(core\\.(autocrlf|eol|symlinks|filemode|ignorecase|precomposeunicode|attributesfile)|filter\\..*|lfs\\.fetch(include|exclude))$';
+// Read before prepareExistingDirectory changes the folder.
+function isReusedWorkTree(settings, isExisting) {
+    return (settings.restoreFileTimes &&
+        isExisting &&
+        external_fs_namespaceObject.existsSync(external_path_namespaceObject.join(settings.repositoryPath, '.git')));
+}
+// Runs after the work tree is final. Never throws.
+async function restore(settings, git, reusedWorkTree, { maxTreeEntries = MAX_TREE_ENTRIES, maxListBytes = MAX_LIST_BYTES } = {}) {
+    // Debug only: with the input off, the log must look as it does today.
+    if (!settings.restoreFileTimes) {
+        core_debug("WarpBuild file times skipped: the input 'restore-file-times' is not true");
+        return;
+    }
+    const progress = { touched: false, refreshed: false };
+    try {
+        const state = prepareJobState(reusedWorkTree);
+        if (typeof state === 'string') {
+            info(`WarpBuild file times skipped: ${state}`);
+            return;
+        }
+        startGroup('WarpBuild: restoring file times');
+        try {
+            await restoreInner(settings, git, state, { maxTreeEntries, maxListBytes }, progress);
+        }
+        finally {
+            endGroup();
+        }
+    }
+    catch (error) {
+        warning(`WarpBuild file times skipped: ${error}`);
+        // Without a refresh, git shows each file with a changed time as modified.
+        if (progress.touched && !progress.refreshed) {
+            try {
+                await git.tryRefreshIndex();
+            }
+            catch {
+                // Best effort.
+            }
+        }
+    }
+}
+// The state folder and this job's id, or the reason to skip.
+function prepareJobState(reusedWorkTree) {
+    if (process.platform !== 'linux' && process.platform !== 'darwin') {
+        return `the platform '${process.platform}' is not supported`;
+    }
+    if (process.env[STATE_DIR_ENV] && !process.env[BOOT_ID_FILE_ENV]) {
+        return `${STATE_DIR_ENV} is set, but ${BOOT_ID_FILE_ENV} is not`;
+    }
+    const stateDir = process.env[STATE_DIR_ENV] || DEFAULT_STATE_DIRS[process.platform];
+    if (!isRealFolder(stateDir) || !isWritable(stateDir)) {
+        return `the state folder '${stateDir}' is not there or not writable (no Warp Drive)`;
+    }
+    const bootIdFile = process.env[BOOT_ID_FILE_ENV] || DEFAULT_BOOT_ID_FILES[process.platform];
+    const jobId = readId(external_path_namespaceObject.join(stateDir, 'job-id'));
+    const bootId = readId(bootIdFile);
+    let idProblem = '';
+    if (!jobId) {
+        idProblem = `'job-id' in '${stateDir}' is missing or empty`;
+    }
+    else if (!bootId) {
+        idProblem = `the boot copy '${bootIdFile}' is missing or empty`;
+    }
+    else if (bootId !== jobId) {
+        idProblem = `the boot copy '${bootIdFile}' does not hold the id in 'job-id'`;
+    }
+    if (idProblem) {
+        // The start script of this boot did not change the ids. This job can change the build
+        // output, so no list on the drive may be used again.
+        reopenAllLists(stateDir);
+        return `${idProblem}, so this boot did not change the ids; each list on the drive is now open`;
+    }
+    if (reusedWorkTree) {
+        return 'the work tree was already there, so git kept its file times';
+    }
+    return { stateDir, jobId };
+}
+async function restoreInner(settings, git, { stateDir, jobId }, { maxTreeEntries, maxListBytes }, progress) {
+    const started = Date.now();
+    const workTree = settings.repositoryPath;
+    const prevJobId = readId(external_path_namespaceObject.join(stateDir, 'prev-job-id'));
+    let listing;
+    let rootTree;
+    try {
+        listing = await git.lsTree('HEAD', maxTreeEntries);
+        rootTree = await git.revParse('HEAD^{tree}', true);
+    }
+    catch (error) {
+        info(`WarpBuild file times skipped: git could not list HEAD: ${error}`);
+        return;
+    }
+    if (listing === undefined) {
+        info(`WarpBuild file times skipped: the tree has more than ${maxTreeEntries} files, links and folders`);
+        return;
+    }
+    const tree = parseTree(listing, rootTree);
+    const listDir = ensureListFolder(stateDir);
+    const listPath = external_path_namespaceObject.join(listDir, `${sha256(`${settings.repositoryOwner}/${settings.repositoryName}\n${workTree}`)}.json`);
+    const salt = await computeSalt(settings, git, tree);
+    const { paths, subSecond } = scanWorkTree(workTree, tree);
+    let old = readList(listPath, maxListBytes);
+    let notUsable = getListNotUsableReason(old, jobId, prevJobId, salt);
+    if (old && !hasTrustedTimes(old)) {
+        // This job then works as a first job.
+        old = {
+            ...old,
+            state: 'open',
+            highWater: Math.floor(Date.now() / 1000),
+            entries: {}
+        };
+        writeList(listPath, old, maxListBytes);
+        notUsable = 'the list has a time that is not trusted';
+        warning(`WarpBuild file times: the list on the Warp Drive has a time more than ${MAX_TRUSTED_FUTURE_MS / 86_400_000} days in the future, or a time that is not a whole number of seconds, so it is dropped and no time from it is kept`);
+    }
+    else if (notUsable) {
+        info(`WarpBuild file times: no time is kept: ${notUsable}`);
+    }
+    const oldEntries = new Map(old && !notUsable ? Object.entries(old.entries) : []);
+    // Later than every time of the list, also of a list that is not usable.
+    const newTime = Math.max(Math.floor(Date.now() / 1000) + 1, old ? getNewestTime(old) + 1 : 0);
+    if (newTime * 1000 - Date.now() > MAX_FUTURE_MS) {
+        // Keep the list's times, so that a later new time stays later than all of them.
+        reopenList(listPath, maxListBytes);
+        warning(`WarpBuild file times skipped: the clock is behind the last job on this Warp Drive (the new file time ${newTime} is more than ${MAX_FUTURE_MS / 1000} s in the future). The work tree keeps the times that git gave it.`);
+        return;
+    }
+    // Folders last and deepest first: a change in a folder changes the folder's time.
+    const depth = (p) => (p === ROOT ? 0 : p.split('/').length);
+    const ordered = [
+        ...paths.filter(p => p.mode !== TREE),
+        ...paths
+            .filter(p => p.mode === TREE)
+            .sort((a, b) => depth(b.path) - depth(a.path))
+    ];
+    const times = new Map();
+    progress.touched = true;
+    for (const p of ordered) {
+        const entry = oldEntries.get(p.path);
+        const time = entry && entry[0] === p.mode && entry[1] === p.oid && entry[2] === p.size
+            ? entry[3]
+            : newTime;
+        try {
+            external_fs_namespaceObject.lutimesSync(getAbsolutePath(workTree, p.path), newTime, time);
+            times.set(p.path, time);
+        }
+        catch (error) {
+            core_debug(`Could not set the time of '${p.path}': ${error}`);
+        }
+    }
+    const entries = new Map();
+    const counts = { files: 0, newFiles: 0, folders: 0, newFolders: 0 };
+    for (const p of paths) {
+        const time = times.get(p.path);
+        const stats = time === undefined
+            ? undefined
+            : tryLstat(getAbsolutePath(workTree, p.path));
+        if (time === undefined ||
+            !stats ||
+            !hasMode(stats, p.mode) ||
+            stats.mtimeNs !== BigInt(time) * NS_PER_S) {
+            continue;
+        }
+        entries.set(p.path, [p.mode, p.oid, p.size, time, `${stats.ctimeNs}`]);
+        if (p.mode === TREE) {
+            counts.folders++;
+            counts.newFolders += time === newTime ? 1 : 0;
+        }
+        else {
+            counts.files++;
+            counts.newFiles += time === newTime ? 1 : 0;
+        }
+    }
+    const refreshStarted = Date.now();
+    if (!(await git.tryRefreshIndex())) {
+        warning('WarpBuild file times: git update-index --refresh failed, so git can show unchanged files as modified');
+    }
+    progress.refreshed = true;
+    const refreshMs = Date.now() - refreshStarted;
+    const gotNewTime = [...times.values()].includes(newTime);
+    const newList = {
+        version: LIST_VERSION,
+        state: 'open',
+        jobId,
+        salt,
+        // newTime - 1 is not in the future, and still not before any time of the old list.
+        highWater: gotNewTime ? newTime : newTime - 1,
+        entries: Object.fromEntries(entries)
+    };
+    const written = writeList(listPath, newList, maxListBytes);
+    if (!written) {
+        // Without entries, but with a high water that keeps the next new times later than this job's.
+        if (!writeList(listPath, { ...newList, entries: {} }, maxListBytes)) {
+            reopenList(listPath, maxListBytes);
+        }
+        info(`WarpBuild file times: the repository is too large for kept file times (its list would be more than ${maxListBytes} bytes), so the next job keeps no time`);
+    }
+    const passMs = Date.now() - started;
+    // No file may have a time in the future when the next step starts. A file system that keeps
+    // whole seconds only gives a later write the same times as ours in the same second, so then
+    // also let that second pass, or the post step cannot see the write.
+    let waitUntil = gotNewTime ? newTime : 0;
+    if (!subSecond) {
+        waitUntil = Math.max(waitUntil, Math.floor(Date.now() / 1000)) + 1;
+    }
+    await sleepUntil(waitUntil * 1000);
+    if (written) {
+        setFileTimes(listPath, jobId);
+    }
+    const notSet = tree.length - entries.size;
+    const parts = [
+        `files kept ${counts.files - counts.newFiles}, new ${counts.newFiles}`,
+        `folders kept ${counts.folders - counts.newFolders}, new ${counts.newFolders}`,
+        ...(notSet ? [`not set ${notSet}`] : []),
+        `${toSeconds(passMs)} s (git index refresh ${toSeconds(refreshMs)} s), clock wait ${toSeconds(Date.now() - started - passMs)} s`
+    ];
+    info(`WarpBuild file times: ${parts.join('; ')}`);
+}
+// The post step: keep only the paths that the job did not change, and seal the list.
+// Never throws.
+async function seal(workTree, listPath, jobId) {
+    if (!workTree || !listPath || !jobId) {
+        return;
+    }
+    try {
+        const listDir = external_path_namespaceObject.dirname(listPath);
+        if (!isRealFolder(listDir) || !isRealFolder(external_path_namespaceObject.dirname(listDir))) {
+            info(`WarpBuild file times: '${listDir}' is not a real folder, so the list is not sealed`);
+            return;
+        }
+        const list = readList(listPath);
+        if (!list || list.state !== 'open' || list.jobId !== jobId) {
+            info('WarpBuild file times: the list is not the open list of this job, so it is not sealed');
+            return;
+        }
+        const kept = new Map();
+        let newest = list.highWater;
+        for (const [p, entry] of Object.entries(list.entries)) {
+            const stats = tryLstat(getAbsolutePath(workTree, p));
+            // ctime also shows a write that put the old mtime back, such as `cp -p` or a tar extract.
+            if (!stats ||
+                !hasMode(stats, entry[0]) ||
+                (entry[2] !== null && Number(stats.size) !== entry[2]) ||
+                stats.mtimeNs !== BigInt(entry[3]) * NS_PER_S ||
+                `${stats.ctimeNs}` !== entry[4]) {
+                continue;
+            }
+            kept.set(p, entry);
+            newest = Math.max(newest, entry[3]);
+        }
+        const sealed = writeList(listPath, {
+            ...list,
+            state: 'sealed',
+            highWater: Math.max(Math.floor(Date.now() / 1000), newest),
+            entries: Object.fromEntries(kept)
+        });
+        if (!sealed) {
+            info('WarpBuild file times: the repository is too large for kept file times, so the list is not sealed');
+            return;
+        }
+        info(`WarpBuild file times: sealed the list, ${kept.size} of ${Object.keys(list.entries).length} paths are unchanged`);
+    }
+    catch (error) {
+        warning(`WarpBuild file times: the list is not sealed: ${error}`);
+    }
+}
+// A real folder in the state folder, so that no read or write follows a link out of it.
+function ensureListFolder(stateDir) {
+    const listDir = external_path_namespaceObject.join(stateDir, LIST_FOLDER);
+    try {
+        external_fs_namespaceObject.mkdirSync(listDir);
+    }
+    catch (error) {
+        if (error.code !== 'EEXIST') {
+            throw error;
+        }
+    }
+    if (!isRealFolder(stateDir) || !isRealFolder(listDir)) {
+        throw new Error(`'${listDir}' is not a real folder`);
+    }
+    return listDir;
+}
+function reopenAllLists(stateDir) {
+    const listDir = external_path_namespaceObject.join(stateDir, LIST_FOLDER);
+    const stats = tryLstat(listDir);
+    if (!stats) {
+        return;
+    }
+    if (!stats.isDirectory()) {
+        // A good pass never reads a list from it either.
+        warning(`WarpBuild file times: '${listDir}' is not a real folder, so its lists are not changed`);
+        return;
+    }
+    for (const name of external_fs_namespaceObject.readdirSync(listDir)) {
+        if (name.endsWith('.json')) {
+            reopenList(external_path_namespaceObject.join(listDir, name));
+        }
+    }
+}
+// An open list is never used again. Its entries and high water stay, so that a later new time
+// stays later than every earlier time.
+function reopenList(listPath, maxListBytes = MAX_LIST_BYTES) {
+    const list = readList(listPath, maxListBytes);
+    if (list?.state === 'open') {
+        return;
+    }
+    if (list) {
+        try {
+            if (writeList(listPath, { ...list, state: 'open' }, maxListBytes)) {
+                return;
+            }
+        }
+        catch (error) {
+            core_debug(`Could not open the list '${listPath}': ${error}`);
+        }
+    }
+    try {
+        external_fs_namespaceObject.unlinkSync(listPath);
+    }
+    catch (error) {
+        if (error.code !== 'ENOENT') {
+            warning(`WarpBuild file times: could not open or remove the list '${listPath}': ${error}`);
+        }
+    }
+}
+function getListNotUsableReason(list, jobId, prevJobId, salt) {
+    if (!list) {
+        return 'there is no readable list from the last job';
+    }
+    if (list.state !== 'sealed') {
+        return 'the list is open (the last job did not seal it, or a later boot did not change the ids)';
+    }
+    if (!prevJobId || prevJobId === jobId || list.jobId !== prevJobId) {
+        return 'the list is not from the job that saved this Warp Drive';
+    }
+    if (list.salt !== salt) {
+        return 'the checkout settings are not the same as in the last job';
+    }
+    if (getNewestTime(list) * 1000 > Date.now()) {
+        return 'the list has a time that is later than now';
+    }
+    return null;
+}
+function hasTrustedTimes(list) {
+    const times = [list.highWater, ...Object.values(list.entries).map(e => e[3])];
+    return (times.every(t => Number.isSafeInteger(t) && t > 0) &&
+        (getNewestTime(list) + 1) * 1000 - Date.now() <= MAX_TRUSTED_FUTURE_MS);
+}
+function getNewestTime(list) {
+    let newest = list.highWater;
+    for (const entry of Object.values(list.entries)) {
+        newest = Math.max(newest, entry[3]);
+    }
+    return newest;
+}
+async function computeSalt(settings, git, tree) {
+    const config = sortConfigByKey(await git.getEffectiveConfig(SALT_CONFIG));
+    const attributesFile = getGlobalAttributesFile(config, settings.repositoryPath);
+    const attributes = tree
+        .filter(e => external_path_namespaceObject.posix.basename(e.path) === '.gitattributes')
+        .map(e => `${e.mode} ${e.oid} ${e.path}`);
+    return sha256(JSON.stringify({
+        version: LIST_VERSION,
+        platform: process.platform,
+        arch: process.arch,
+        workTree: settings.repositoryPath,
+        config,
+        globalAttributes: [attributesFile, hashSaltFile(attributesFile)],
+        infoAttributes: hashSaltFile(external_path_namespaceObject.join(settings.repositoryPath, '.git', 'info', 'attributes')),
+        lfs: settings.lfs,
+        lfsSkipSmudge: process.env['GIT_LFS_SKIP_SMUDGE'] ?? null,
+        lfsConfig: tree.find(e => e.path === '.lfsconfig')?.oid ?? null,
+        sparseCheckout: settings.sparseCheckout
+            ? {
+                patterns: settings.sparseCheckout,
+                coneMode: settings.sparseCheckoutConeMode
+            }
+            : null,
+        attributes,
+        imageOS: process.env['ImageOS'] ?? null,
+        imageVersion: process.env['ImageVersion'] ?? null
+    }));
+}
+// `git lfs install` writes its keys in an order that changes from job to job, so the salt uses the
+// lines sorted by key. The sort is stable: the values of a key that is set more than one time keep
+// their order, because git uses the last one.
+function sortConfigByKey(config) {
+    const key = (line) => line.split(' ', 1)[0];
+    return config
+        .split('\n')
+        .filter(line => line)
+        .sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0))
+        .join('\n');
+}
+// The file in core.attributesFile, else git's default. When the action gave git a temporary HOME,
+// git did not read the default file under the real HOME; hashing that file too only costs kept
+// times when it changes.
+function getGlobalAttributesFile(config, workTree) {
+    let value = '';
+    for (const line of config.split('\n')) {
+        if (line.startsWith('core.attributesfile ')) {
+            value = line.slice('core.attributesfile '.length);
+        }
+    }
+    if (value) {
+        return value.startsWith('~/')
+            ? external_path_namespaceObject.join(external_os_namespaceObject.homedir(), value.slice(2))
+            : external_path_namespaceObject.resolve(workTree, value);
+    }
+    const configHome = process.env['XDG_CONFIG_HOME'] || external_path_namespaceObject.join(external_os_namespaceObject.homedir(), '.config');
+    return external_path_namespaceObject.join(configHome, 'git', 'attributes');
+}
+// A missing file counts as empty. Git follows links here, so this read does too.
+function hashSaltFile(file) {
+    const content = readSmallFile(file, MAX_ATTRIBUTES_BYTES, true);
+    if (content !== undefined) {
+        return sha256(content);
+    }
+    if (!external_fs_namespaceObject.existsSync(file)) {
+        return '';
+    }
+    throw new Error(`'${file}' is not a regular file of at most ${MAX_ATTRIBUTES_BYTES} bytes`);
+}
+function parseTree(listing, rootTree) {
+    const entries = [{ path: ROOT, mode: TREE, oid: rootTree }];
+    for (const record of listing.split('\0')) {
+        if (!record) {
+            continue;
+        }
+        const tab = record.indexOf('\t');
+        const [mode, , oid] = record.slice(0, Math.max(tab, 0)).split(' ');
+        if (tab < 0 || !mode || !oid) {
+            throw new Error(`unexpected git ls-tree output '${record}'`);
+        }
+        entries.push({ path: record.slice(tab + 1), mode, oid });
+    }
+    return entries;
+}
+// The paths that git wrote and that the pass may change. A path is left out when it is not on
+// disk with the type that git gave it, when it shares its inode with another path (a collision on
+// a file system that ignores case or folds Unicode forms), or when its folder is left out (so no
+// lstat or lutimes goes through a symbolic link). Submodules are left out.
+function scanWorkTree(workTree, tree) {
+    const found = [];
+    const folders = new Set();
+    const inodes = new Map();
+    let subSecond = false;
+    for (const entry of tree) {
+        if (entry.mode === GITLINK ||
+            entry.path.includes(REPLACEMENT_CHARACTER) ||
+            (entry.path !== ROOT && !folders.has(external_path_namespaceObject.posix.dirname(entry.path)))) {
+            continue;
+        }
+        const stats = tryLstat(getAbsolutePath(workTree, entry.path));
+        if (!stats || !hasMode(stats, entry.mode)) {
+            continue;
+        }
+        if (entry.mode === TREE) {
+            folders.add(entry.path);
+        }
+        const inode = `${stats.dev}:${stats.ino}`;
+        inodes.set(inode, (inodes.get(inode) ?? 0) + 1);
+        subSecond ||= stats.mtimeNs % NS_PER_S !== 0n;
+        found.push({
+            ...entry,
+            size: entry.mode === TREE ? null : Number(stats.size),
+            inode
+        });
+    }
+    if (!folders.has(ROOT)) {
+        throw new Error(`the work tree '${workTree}' is not a folder`);
+    }
+    const eligibleFolders = new Set();
+    const paths = [];
+    for (const { inode, ...p } of found) {
+        if (inodes.get(inode) !== 1 ||
+            (p.path !== ROOT && !eligibleFolders.has(external_path_namespaceObject.posix.dirname(p.path)))) {
+            continue;
+        }
+        if (p.mode === TREE) {
+            eligibleFolders.add(p.path);
+        }
+        paths.push(p);
+    }
+    return { paths, subSecond };
+}
+function hasMode(stats, mode) {
+    switch (mode) {
+        case TREE:
+            return stats.isDirectory();
+        case SYMLINK:
+            return stats.isSymbolicLink();
+        case '100644':
+        case '100755':
+            return stats.isFile();
+        default:
+            return false;
+    }
+}
+function readList(listPath, maxListBytes = MAX_LIST_BYTES) {
+    const text = readSmallFile(listPath, maxListBytes);
+    if (text === undefined) {
+        return null;
+    }
+    let list;
+    try {
+        list = JSON.parse(text);
+    }
+    catch {
+        return null;
+    }
+    const valid = !!list &&
+        list.version === LIST_VERSION &&
+        (list.state === 'open' || list.state === 'sealed') &&
+        typeof list.jobId === 'string' &&
+        typeof list.salt === 'string' &&
+        typeof list.highWater === 'number' &&
+        typeof list.entries === 'object' &&
+        list.entries !== null &&
+        !Array.isArray(list.entries) &&
+        Object.values(list.entries).every(isEntry);
+    return valid ? list : null;
+}
+function isEntry(entry) {
+    return (Array.isArray(entry) &&
+        entry.length === 5 &&
+        typeof entry[0] === 'string' &&
+        typeof entry[1] === 'string' &&
+        (entry[2] === null || Number.isSafeInteger(entry[2])) &&
+        typeof entry[3] === 'number' &&
+        typeof entry[4] === 'string');
+}
+// A random temp name, created with O_EXCL, then fsync and rename: a reader sees the old list or
+// the new one, and no write follows a link that a job left in the folder. A list that the next job
+// could not read back is not written.
+function writeList(listPath, list, maxListBytes = MAX_LIST_BYTES) {
+    const text = JSON.stringify(list);
+    if (Buffer.byteLength(text) > maxListBytes) {
+        return false;
+    }
+    const temp = external_path_namespaceObject.join(external_path_namespaceObject.dirname(listPath), `.${external_crypto_namespaceObject.randomBytes(16).toString('hex')}.tmp`);
+    try {
+        const fd = external_fs_namespaceObject.openSync(temp, 'wx');
+        try {
+            external_fs_namespaceObject.writeFileSync(fd, text);
+            external_fs_namespaceObject.fsyncSync(fd);
+        }
+        finally {
+            external_fs_namespaceObject.closeSync(fd);
+        }
+        external_fs_namespaceObject.renameSync(temp, listPath);
+    }
+    finally {
+        external_fs_namespaceObject.rmSync(temp, { force: true });
+    }
+    return true;
+}
+// Never blocks: a FIFO, a device or a file above maxBytes gives undefined, and so does a link
+// unless followLinks is set.
+function readSmallFile(file, maxBytes, followLinks = false) {
+    let fd;
+    try {
+        fd = external_fs_namespaceObject.openSync(file, external_fs_namespaceObject.constants.O_RDONLY |
+            external_fs_namespaceObject.constants.O_NONBLOCK |
+            (followLinks ? 0 : external_fs_namespaceObject.constants.O_NOFOLLOW));
+    }
+    catch {
+        return undefined;
+    }
+    try {
+        const stats = external_fs_namespaceObject.fstatSync(fd);
+        if (!stats.isFile() || stats.size > maxBytes) {
+            return undefined;
+        }
+        const buffer = Buffer.alloc(stats.size);
+        let length = 0;
+        while (length < buffer.length) {
+            const read = external_fs_namespaceObject.readSync(fd, buffer, length, buffer.length - length, null);
+            if (read === 0) {
+                break;
+            }
+            length += read;
+        }
+        return buffer.toString('utf8', 0, length);
+    }
+    catch {
+        return undefined;
+    }
+    finally {
+        try {
+            external_fs_namespaceObject.closeSync(fd);
+        }
+        catch {
+            // Nothing to do.
+        }
+    }
+}
+function readId(file) {
+    return readSmallFile(file, MAX_ID_BYTES)?.trim() ?? '';
+}
+function isRealFolder(folder) {
+    return !!folder && !!tryLstat(folder)?.isDirectory();
+}
+function isWritable(folder) {
+    try {
+        external_fs_namespaceObject.accessSync(folder, external_fs_namespaceObject.constants.W_OK);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function tryLstat(file) {
+    try {
+        return external_fs_namespaceObject.lstatSync(file, { bigint: true });
+    }
+    catch {
+        return undefined;
+    }
+}
+function getAbsolutePath(workTree, p) {
+    return p === ROOT ? workTree : external_path_namespaceObject.join(workTree, p);
+}
+async function sleepUntil(ms) {
+    const delay = Math.min(ms - Date.now(), MAX_WAIT_MS);
+    if (delay > 0) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+    }
+}
+function sha256(text) {
+    return external_crypto_namespaceObject.createHash('sha256').update(text).digest('hex');
+}
+function toSeconds(ms) {
+    return (ms / 1000).toFixed(2);
+}
+
 ;// CONCATENATED MODULE: external "stream/promises"
 const promises_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("stream/promises");
 ;// CONCATENATED MODULE: ./src/warpbuild/backend-api.ts
@@ -42857,6 +43595,7 @@ async function hasGit() {
 
 
 
+
 async function getSource(settings) {
     // Repository URL
     info(`Syncing repository: ${settings.repositoryOwner}/${settings.repositoryName}`);
@@ -42871,6 +43610,7 @@ async function getSource(settings) {
         isExisting = false;
         await mkdirP(settings.repositoryPath);
     }
+    const reusedWorkTree = isReusedWorkTree(settings, isExisting);
     // Git command manager
     startGroup('Getting Git version info');
     const git = await getGitCommandManager(settings);
@@ -43101,6 +43841,14 @@ async function getSource(settings) {
         setOutput('commit', commitSHA.trim());
         // Check for incorrect pull request merge commit
         await checkCommitInfo(settings.authToken, commitInfo, settings.repositoryOwner, settings.repositoryName, settings.ref, settings.commit, settings.githubServerUrl);
+        // WarpBuild kept file times: best effort, after the work tree is final (checkout, LFS,
+        // submodules) and before contribute(), whose process guard can end the process.
+        try {
+            await restore(settings, git, reusedWorkTree);
+        }
+        catch (error) {
+            warning(`WarpBuild file times skipped: ${error}`);
+        }
         // Remove auth BEFORE the best-effort mirror upload. contribute() installs a fail-open
         // process guard that can process.exit(0) on an uncaught upload error, and process.exit does
         // NOT unwind `finally` — so the http.extraheader credential must be cleared from the
@@ -43134,6 +43882,16 @@ async function getSource(settings) {
     }
 }
 async function cleanup(repositoryPath) {
+    try {
+        await cleanupAuth(repositoryPath);
+    }
+    finally {
+        // After the auth removal: a hang or a crash of the seal must not keep the token. A seal
+        // that does not run leaves the list open, which is safe.
+        await seal(repositoryPath, FileTimesListPath, FileTimesJobId);
+    }
+}
+async function cleanupAuth(repositoryPath) {
     // Repo exists?
     if (!repositoryPath ||
         !fileExistsSync(external_path_namespaceObject.join(repositoryPath, '.git', 'config'))) {
@@ -43422,6 +44180,10 @@ async function getInputs() {
         (getInput('allow-unsafe-pr-checkout') || 'false').toUpperCase() ===
             'TRUE';
     core_debug(`allow unsafe PR checkout = ${result.allowUnsafePrCheckout}`);
+    // Restore file times (WarpBuild Warp Drive)
+    result.restoreFileTimes =
+        (getInput('restore-file-times') || 'false').toUpperCase() === 'TRUE';
+    core_debug(`restore file times = ${result.restoreFileTimes}`);
     // The default self-checkout (this repository with no explicit ref) always
     // resolves to the trusted ref/commit GitHub set for the triggering event, so
     // the fork-checkout guard only needs to run when the caller customized the

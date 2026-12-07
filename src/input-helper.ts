@@ -185,6 +185,11 @@ export async function getInputs(): Promise<IGitSourceSettings> {
     'TRUE'
   core.debug(`allow unsafe PR checkout = ${result.allowUnsafePrCheckout}`)
 
+  // Restore file times (WarpBuild Warp Drive)
+  result.restoreFileTimes =
+    (core.getInput('restore-file-times') || 'false').toUpperCase() === 'TRUE'
+  core.debug(`restore file times = ${result.restoreFileTimes}`)
+
   // The default self-checkout (this repository with no explicit ref) always
   // resolves to the trusted ref/commit GitHub set for the triggering event, so
   // the fork-checkout guard only needs to run when the caller customized the
