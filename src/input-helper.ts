@@ -187,7 +187,7 @@ export async function getInputs(): Promise<IGitSourceSettings> {
 
   // Restore file times (WarpBuild Warp Drive)
   result.restoreFileTimes =
-    (core.getInput('restore-file-times') || 'false').toUpperCase() === 'TRUE'
+    (core.getInput('restore-file-times') || 'true').toUpperCase() === 'TRUE'
   core.debug(`restore file times = ${result.restoreFileTimes}`)
 
   // The default self-checkout (this repository with no explicit ref) always
