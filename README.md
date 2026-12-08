@@ -46,20 +46,23 @@ job changed.
   `CARGO_TARGET_DIR`, `xcodebuild -derivedDataPath` or `cmake -B`). Use the same checkout `path` in
   each job.
 - The first job builds everything, because there is no list yet.
+- After a job that failed or was cancelled, the next job keeps no file time and builds everything,
+  as with a plain checkout.
 - With kept times, a build in CI behaves like a build in a work tree that stays between jobs (a
   self-hosted runner, or a developer machine). The limits of the build tool for that case apply here
   too.
-- If a build step fails and leaves a broken output that the tool trusts (for example a GNU make
-  recipe that writes its target and then fails, without `.DELETE_ON_ERROR`), the next job trusts
-  that output too. To recover, delete the output or the drive.
+- A build step that fails but does not fail the job (`continue-on-error`, or a script that hides the
+  error) can leave a broken output that the tool trusts in the next job. To recover, delete the
+  output or the drive.
 - make, Ninja and CMake do not see a change of the compiler or of the system headers. After a
   change of the toolchain or of the runner image, clear the build output. (When the value of the
   environment variable `ImageOS` or `ImageVersion` changes, the action gives all files a new time.
   This helps only on runner images that set these variables.)
 - A cache step that puts build output from a different job on the drive is not supported.
-- If a job stops while a tool writes a file, the drive can keep a half-written output. Build tools
-  that work from the drive have this risk without the input too; with kept times it also applies to
-  the tools that compare file times.
+- If a job stops while a tool writes a file, the drive can keep a half-written output. A cancelled
+  job, or a job whose post step does not run, leaves the list open, so the tools that compare file
+  times build everything in the next job. Other tools that work from the drive have this risk with
+  or without the input.
 - Submodule files get a new time in each job.
 - The action does not keep file times for a repository with more than 400,000 files, links and
   folders, or when its list of file times would be larger than 64 MiB.
@@ -253,6 +256,11 @@ Please refer to the [release page](https://github.com/WarpBuilds/checkout/releas
     # folder.
     # Default: false
     restore-file-times: ''
+
+    # Internal: do not set. The post step of `restore-file-times` reads it to see if
+    # the job passed.
+    # Default: ${{ job.status }}
+    job-status: ''
 ```
 <!-- end usage -->
 

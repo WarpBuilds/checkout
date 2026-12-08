@@ -415,11 +415,13 @@ export async function cleanup(repositoryPath: string): Promise<void> {
     await cleanupAuth(repositoryPath)
   } finally {
     // After the auth removal: a hang or a crash of the seal must not keep the token. A seal
-    // that does not run leaves the list open, which is safe.
+    // that does not run leaves the list open, which is safe. The runner evaluates the
+    // job-status input again for the post step, so it holds the job's status at this time.
     await warpbuildFileTimes.seal(
       repositoryPath,
       stateHelper.FileTimesListPath,
-      stateHelper.FileTimesJobId
+      stateHelper.FileTimesJobId,
+      core.getInput('job-status')
     )
   }
 }

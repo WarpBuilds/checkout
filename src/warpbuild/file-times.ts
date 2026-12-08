@@ -367,7 +367,8 @@ async function restoreInner(
 export async function seal(
   workTree: string,
   listPath: string,
-  jobId: string
+  jobId: string,
+  jobStatus: string
 ): Promise<void> {
   if (!workTree || !listPath || !jobId) {
     return
@@ -384,6 +385,19 @@ export async function seal(
     if (!list || list.state !== 'open' || list.jobId !== jobId) {
       core.info(
         'WarpBuild file times: the list is not the open list of this job, so it is not sealed'
+      )
+      return
+    }
+    // A failed or cancelled job can leave a broken output, such as a make target that its recipe
+    // wrote before it failed. The list stays open, so the next job gives every path a new time.
+    // The high water moves to now, so that this new time is also later than such an output.
+    if (jobStatus !== 'success') {
+      writeList(listPath, {
+        ...list,
+        highWater: Math.max(Math.floor(Date.now() / 1000), list.highWater)
+      })
+      core.info(
+        `WarpBuild file times: the job did not pass (status '${jobStatus}'), so the list is not sealed and the next job keeps no file time`
       )
       return
     }

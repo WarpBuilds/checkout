@@ -42351,7 +42351,7 @@ async function restoreInner(settings, git, { stateDir, jobId }, { maxTreeEntries
 }
 // The post step: keep only the paths that the job did not change, and seal the list.
 // Never throws.
-async function seal(workTree, listPath, jobId) {
+async function seal(workTree, listPath, jobId, jobStatus) {
     if (!workTree || !listPath || !jobId) {
         return;
     }
@@ -42364,6 +42364,17 @@ async function seal(workTree, listPath, jobId) {
         const list = readList(listPath);
         if (!list || list.state !== 'open' || list.jobId !== jobId) {
             info('WarpBuild file times: the list is not the open list of this job, so it is not sealed');
+            return;
+        }
+        // A failed or cancelled job can leave a broken output, such as a make target that its recipe
+        // wrote before it failed. The list stays open, so the next job gives every path a new time.
+        // The high water moves to now, so that this new time is also later than such an output.
+        if (jobStatus !== 'success') {
+            writeList(listPath, {
+                ...list,
+                highWater: Math.max(Math.floor(Date.now() / 1000), list.highWater)
+            });
+            info(`WarpBuild file times: the job did not pass (status '${jobStatus}'), so the list is not sealed and the next job keeps no file time`);
             return;
         }
         const kept = new Map();
@@ -43906,8 +43917,9 @@ async function cleanup(repositoryPath) {
     }
     finally {
         // After the auth removal: a hang or a crash of the seal must not keep the token. A seal
-        // that does not run leaves the list open, which is safe.
-        await seal(repositoryPath, FileTimesListPath, FileTimesJobId);
+        // that does not run leaves the list open, which is safe. The runner evaluates the
+        // job-status input again for the post step, so it holds the job's status at this time.
+        await seal(repositoryPath, FileTimesListPath, FileTimesJobId, getInput('job-status'));
     }
 }
 async function cleanupAuth(repositoryPath) {

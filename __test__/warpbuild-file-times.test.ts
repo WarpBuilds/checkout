@@ -196,11 +196,12 @@ async function startJob(
 }
 
 // The post step.
-async function endJob(): Promise<void> {
+async function endJob(jobStatus = 'success'): Promise<void> {
   await fileTimes.seal(
     work,
     savedState['fileTimesListPath'] ?? '',
-    savedState['fileTimesJobId'] ?? ''
+    savedState['fileTimesJobId'] ?? '',
+    jobStatus
   )
 }
 
@@ -1087,6 +1088,35 @@ describe('warpbuild file times', () => {
       const job2 = await startJob(c1, {prepare: setValues(['tee', 'cat'])})
       await endJob()
       expectNewTime(job2, allPaths(job2), [job1.after])
+    },
+    TIMEOUT
+  )
+
+  it.each([
+    ['success', true],
+    ['failure', false],
+    ['cancelled', false],
+    ['', false]
+  ])(
+    'seals the list only when the job status is success (%j)',
+    async (jobStatus, sealed) => {
+      const c1 = commit({'a.txt': 'a', 'd/b.txt': 'b'})
+      const job1 = await startJob(c1)
+      // The build: past the second of the pass's new time.
+      await new Promise(resolve => setTimeout(resolve, 1100))
+      const buildEnd = Math.floor(Date.now() / 1000)
+      await endJob(jobStatus as string)
+      const list = readJson(listFile())
+      expect(list.state).toBe(sealed ? 'sealed' : 'open')
+      expect(list.highWater).toBeGreaterThanOrEqual(buildEnd)
+
+      const job2 = await startJob(c1)
+      if (sealed) {
+        expectKept(job2, job1, allPaths(job1))
+      } else {
+        expect(infos.join('\n')).toContain('the job did not pass')
+        expectNewTime(job2, allPaths(job2), [job1.after])
+      }
     },
     TIMEOUT
   )
