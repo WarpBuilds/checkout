@@ -107,6 +107,16 @@ inputs:
       context commonly leads to "pwn request" vulnerabilities. Set to `true`
       only after reviewing the risks at https://gh.io/securely-using-pull_request_target.
     default: false
+  restore-file-times:
+    description: >
+      Whether to keep the modification times of unchanged files and folders from
+      the last job on the same WarpBuild Warp Drive, so that build tools that
+      compare file times (make, Ninja, cargo, MSBuild, Xcode and more) do not
+      build unchanged code again. Changed and new files get a new time. Works on
+      WarpBuild Linux and macOS runners with a Warp Drive; in every other case
+      the checkout is a normal checkout. Keep the build output on the Warp Drive,
+      outside the repository folder.
+    default: false
 outputs:
   ref:
     description: 'The branch, tag or SHA that was checked out'

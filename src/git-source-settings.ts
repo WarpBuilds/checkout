@@ -124,4 +124,10 @@ export interface IGitSourceSettings {
    * triggered by pull_request_target or workflow_run.
    */
   allowUnsafePrCheckout: boolean
+
+  /**
+   * Indicates whether to keep the file times of unchanged files from the last
+   * job on the WarpBuild Warp Drive
+   */
+  restoreFileTimes: boolean
 }

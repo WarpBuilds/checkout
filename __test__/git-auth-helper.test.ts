@@ -1195,7 +1195,8 @@ async function setup(testName: string): Promise<void> {
     workflowOrganizationId: 123456,
     setSafeDirectory: true,
     githubServerUrl: githubServerUrl,
-    allowUnsafePrCheckout: false
+    allowUnsafePrCheckout: false,
+    restoreFileTimes: false
   }
 }
 

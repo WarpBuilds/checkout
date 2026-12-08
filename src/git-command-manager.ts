@@ -1,5 +1,6 @@
 import * as core from '@actions/core'
 import * as exec from '@actions/exec'
+import {spawn} from 'child_process'
 import * as fs from 'fs'
 import * as fshelper from './fs-helper.js'
 import * as io from '@actions/io'
@@ -41,6 +42,7 @@ export interface IGitCommandManager {
     }
   ): Promise<void>
   getDefaultBranch(repositoryUrl: string): Promise<string>
+  getEffectiveConfig(pattern: string): Promise<string>
   getSubmoduleConfigPaths(recursive: boolean): Promise<string[]>
   getWorkingDirectory(): string
   init(objectFormat?: string): Promise<void>
@@ -48,9 +50,10 @@ export interface IGitCommandManager {
   lfsFetch(ref: string): Promise<void>
   lfsInstall(): Promise<void>
   log1(format?: string): Promise<string>
+  lsTree(treeish: string, maxEntries: number): Promise<string | undefined>
   remoteAdd(remoteName: string, remoteUrl: string): Promise<void>
   removeEnvironmentVariable(name: string): void
-  revParse(ref: string): Promise<string>
+  revParse(ref: string, silent?: boolean): Promise<string>
   setEnvironmentVariable(name: string, value: string): void
   shaExists(sha: string): Promise<boolean>
   submoduleForeach(command: string, recursive: boolean): Promise<string>
@@ -78,6 +81,7 @@ export interface IGitCommandManager {
     globalConfig?: boolean,
     configFile?: string
   ): Promise<string[]>
+  tryRefreshIndex(): Promise<boolean>
   tryReset(): Promise<boolean>
   version(): Promise<GitVersion>
 }
@@ -345,6 +349,23 @@ class GitCommandManager {
     throw new Error('Unexpected output when retrieving default branch')
   }
 
+  async getEffectiveConfig(pattern: string): Promise<string> {
+    // No scope flag: the values from all config files, as git applies them.
+    const output = await this.execGit(
+      ['config', '--get-regexp', pattern],
+      true,
+      true
+    )
+    // Exit code 1 means that no key matches.
+    if (output.exitCode === 1) {
+      return ''
+    }
+    if (output.exitCode !== 0) {
+      throw new Error(`git config failed with exit code ${output.exitCode}`)
+    }
+    return output.stdout
+  }
+
   async getSubmoduleConfigPaths(recursive: boolean): Promise<string[]> {
     // Get submodule config file paths.
     // Use `--show-origin` to get the config file path for each submodule.
@@ -403,6 +424,49 @@ class GitCommandManager {
     return output.stdout
   }
 
+  async lsTree(
+    treeish: string,
+    maxEntries: number
+  ): Promise<string | undefined> {
+    // Not through execGit: @actions/exec keeps all output in memory until a newline, and the
+    // output of -z has none. Past maxEntries, stop git. Decode once at the end: a chunk can
+    // end inside a multi-byte character.
+    const child = spawn(this.gitPath, ['ls-tree', '-r', '-t', '-z', treeish], {
+      cwd: this.workingDirectory,
+      env: {...process.env, ...this.gitEnv},
+      stdio: ['ignore', 'pipe', 'ignore']
+    })
+    let chunks: Buffer[] = []
+    let entries = 0
+    child.stdout.on('data', (data: Buffer) => {
+      if (entries > maxEntries) {
+        return
+      }
+      for (let i = data.indexOf(0); i >= 0; i = data.indexOf(0, i + 1)) {
+        entries++
+      }
+      if (entries > maxEntries) {
+        chunks = []
+        child.kill()
+      } else {
+        chunks.push(data)
+      }
+    })
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.on('error', reject)
+      child.on('close', resolve)
+    })
+    if (entries > maxEntries) {
+      return undefined
+    }
+    if (exitCode !== 0) {
+      throw new Error(
+        `The process '${this.gitPath}' failed with exit code ${exitCode}`
+      )
+    }
+    return Buffer.concat(chunks).toString('utf8')
+  }
+
   async remoteAdd(remoteName: string, remoteUrl: string): Promise<void> {
     await this.execGit(['remote', 'add', remoteName, remoteUrl])
   }
@@ -417,8 +481,8 @@ class GitCommandManager {
    * @param {string} ref  For example: 'refs/heads/main' or '/refs/tags/v1'
    * @returns {Promise<string>}
    */
-  async revParse(ref: string): Promise<string> {
-    const output = await this.execGit(['rev-parse', ref])
+  async revParse(ref: string, silent = false): Promise<string> {
+    const output = await this.execGit(['rev-parse', ref], false, silent)
     return output.stdout.trim()
   }
 
@@ -590,6 +654,11 @@ class GitCommandManager {
       .trim()
       .split('\n')
       .filter(key => key.trim())
+  }
+
+  async tryRefreshIndex(): Promise<boolean> {
+    const output = await this.execGit(['update-index', '-q', '--refresh'], true)
+    return output.exitCode === 0
   }
 
   async tryReset(): Promise<boolean> {

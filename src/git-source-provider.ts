@@ -9,6 +9,7 @@ import * as path from 'path'
 import * as refHelper from './ref-helper.js'
 import * as stateHelper from './state-helper.js'
 import * as urlHelper from './url-helper.js'
+import * as warpbuildFileTimes from './warpbuild/file-times.js'
 import * as warpbuildMirror from './warpbuild/mirror-cache.js'
 import {
   MinimumGitSparseCheckoutVersion,
@@ -34,6 +35,10 @@ export async function getSource(settings: IGitSourceSettings): Promise<void> {
     isExisting = false
     await io.mkdirP(settings.repositoryPath)
   }
+  const reusedWorkTree = warpbuildFileTimes.isReusedWorkTree(
+    settings,
+    isExisting
+  )
 
   // Git command manager
   core.startGroup('Getting Git version info')
@@ -365,6 +370,14 @@ export async function getSource(settings: IGitSourceSettings): Promise<void> {
       settings.githubServerUrl
     )
 
+    // WarpBuild kept file times: best effort, after the work tree is final (checkout, LFS,
+    // submodules) and before contribute(), whose process guard can end the process.
+    try {
+      await warpbuildFileTimes.restore(settings, git, reusedWorkTree)
+    } catch (error) {
+      core.warning(`WarpBuild file times skipped: ${error}`)
+    }
+
     // Remove auth BEFORE the best-effort mirror upload. contribute() installs a fail-open
     // process guard that can process.exit(0) on an uncaught upload error, and process.exit does
     // NOT unwind `finally` — so the http.extraheader credential must be cleared from the
@@ -398,6 +411,20 @@ export async function getSource(settings: IGitSourceSettings): Promise<void> {
 }
 
 export async function cleanup(repositoryPath: string): Promise<void> {
+  try {
+    await cleanupAuth(repositoryPath)
+  } finally {
+    // After the auth removal: a hang or a crash of the seal must not keep the token. A seal
+    // that does not run leaves the list open, which is safe.
+    await warpbuildFileTimes.seal(
+      repositoryPath,
+      stateHelper.FileTimesListPath,
+      stateHelper.FileTimesJobId
+    )
+  }
+}
+
+async function cleanupAuth(repositoryPath: string): Promise<void> {
   // Repo exists?
   if (
     !repositoryPath ||

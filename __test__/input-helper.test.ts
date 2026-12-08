@@ -126,6 +126,7 @@ describe('input-helper tests', () => {
     expect(settings.repositoryPath).toBe(gitHubWorkspace)
     expect(settings.setSafeDirectory).toBe(true)
     expect(settings.allowUnsafePrCheckout).toBe(false)
+    expect(settings.restoreFileTimes).toBe(false)
   })
 
   it('qualifies ref', async () => {
