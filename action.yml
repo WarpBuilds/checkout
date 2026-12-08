@@ -115,8 +115,14 @@ inputs:
       build unchanged code again. Changed and new files get a new time. Works on
       WarpBuild Linux and macOS runners with a Warp Drive; in every other case
       the checkout is a normal checkout. Keep the build output on the Warp Drive,
-      outside the repository folder.
-    default: false
+      outside the repository folder. It is on by default. To turn it off, set it
+      to `false`.
+    default: true
+  job-status:
+    description: >
+      Internal: do not set. The post step of `restore-file-times` reads it to see
+      if the job passed.
+    default: ${{ job.status }}
 outputs:
   ref:
     description: 'The branch, tag or SHA that was checked out'

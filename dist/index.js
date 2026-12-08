@@ -42148,8 +42148,14 @@ async function restore(settings, git, reusedWorkTree, { maxTreeEntries = MAX_TRE
     const progress = { touched: false, refreshed: false };
     try {
         const state = prepareJobState(reusedWorkTree);
-        if (typeof state === 'string') {
-            info(`WarpBuild file times skipped: ${state}`);
+        if ('reason' in state) {
+            const message = `WarpBuild file times skipped: ${state.reason}`;
+            if (state.quiet) {
+                core_debug(message);
+            }
+            else {
+                info(message);
+            }
             return;
         }
         startGroup('WarpBuild: restoring file times');
@@ -42176,24 +42182,37 @@ async function restore(settings, git, reusedWorkTree, { maxTreeEntries = MAX_TRE
 // The state folder and this job's id, or the reason to skip.
 function prepareJobState(reusedWorkTree) {
     if (process.platform !== 'linux' && process.platform !== 'darwin') {
-        return `the platform '${process.platform}' is not supported`;
+        return {
+            reason: `the platform '${process.platform}' is not supported`,
+            quiet: true
+        };
     }
     if (process.env[STATE_DIR_ENV] && !process.env[BOOT_ID_FILE_ENV]) {
-        return `${STATE_DIR_ENV} is set, but ${BOOT_ID_FILE_ENV} is not`;
+        return {
+            reason: `${STATE_DIR_ENV} is set, but ${BOOT_ID_FILE_ENV} is not`,
+            quiet: false
+        };
     }
     const stateDir = process.env[STATE_DIR_ENV] || DEFAULT_STATE_DIRS[process.platform];
     if (!isRealFolder(stateDir) || !isWritable(stateDir)) {
-        return `the state folder '${stateDir}' is not there or not writable (no Warp Drive)`;
+        return {
+            reason: `the state folder '${stateDir}' is not there or not writable (no Warp Drive)`,
+            quiet: true
+        };
     }
     const bootIdFile = process.env[BOOT_ID_FILE_ENV] || DEFAULT_BOOT_ID_FILES[process.platform];
     const jobId = readId(external_path_namespaceObject.join(stateDir, 'job-id'));
     const bootId = readId(bootIdFile);
     let idProblem = '';
+    let quiet = false;
     if (!jobId) {
         idProblem = `'job-id' in '${stateDir}' is missing or empty`;
     }
     else if (!bootId) {
         idProblem = `the boot copy '${bootIdFile}' is missing or empty`;
+        // Normal for a job container that sees the drive but not the boot copy, and for a start
+        // script from before kept file times.
+        quiet = true;
     }
     else if (bootId !== jobId) {
         idProblem = `the boot copy '${bootIdFile}' does not hold the id in 'job-id'`;
@@ -42202,10 +42221,16 @@ function prepareJobState(reusedWorkTree) {
         // The start script of this boot did not change the ids. This job can change the build
         // output, so no list on the drive may be used again.
         reopenAllLists(stateDir);
-        return `${idProblem}, so this boot did not change the ids; each list on the drive is now open`;
+        return {
+            reason: `${idProblem}, so this boot did not change the ids; each list on the drive is now open`,
+            quiet
+        };
     }
     if (reusedWorkTree) {
-        return 'the work tree was already there, so git kept its file times';
+        return {
+            reason: 'the work tree was already there, so git kept its file times',
+            quiet: true
+        };
     }
     return { stateDir, jobId };
 }
@@ -42351,7 +42376,7 @@ async function restoreInner(settings, git, { stateDir, jobId }, { maxTreeEntries
 }
 // The post step: keep only the paths that the job did not change, and seal the list.
 // Never throws.
-async function seal(workTree, listPath, jobId) {
+async function seal(workTree, listPath, jobId, jobStatus) {
     if (!workTree || !listPath || !jobId) {
         return;
     }
@@ -42364,6 +42389,17 @@ async function seal(workTree, listPath, jobId) {
         const list = readList(listPath);
         if (!list || list.state !== 'open' || list.jobId !== jobId) {
             info('WarpBuild file times: the list is not the open list of this job, so it is not sealed');
+            return;
+        }
+        // A failed or cancelled job can leave a broken output, such as a make target that its recipe
+        // wrote before it failed. The list stays open, so the next job gives every path a new time.
+        // The high water moves to now, so that this new time is also later than such an output.
+        if (jobStatus !== 'success') {
+            writeList(listPath, {
+                ...list,
+                highWater: Math.max(Math.floor(Date.now() / 1000), list.highWater)
+            });
+            info(`WarpBuild file times: the job did not pass (status '${jobStatus}'), so the list is not sealed and the next job keeps no file time`);
             return;
         }
         const kept = new Map();
@@ -43906,8 +43942,9 @@ async function cleanup(repositoryPath) {
     }
     finally {
         // After the auth removal: a hang or a crash of the seal must not keep the token. A seal
-        // that does not run leaves the list open, which is safe.
-        await seal(repositoryPath, FileTimesListPath, FileTimesJobId);
+        // that does not run leaves the list open, which is safe. The runner evaluates the
+        // job-status input again for the post step, so it holds the job's status at this time.
+        await seal(repositoryPath, FileTimesListPath, FileTimesJobId, getInput('job-status'));
     }
 }
 async function cleanupAuth(repositoryPath) {
@@ -44201,7 +44238,7 @@ async function getInputs() {
     core_debug(`allow unsafe PR checkout = ${result.allowUnsafePrCheckout}`);
     // Restore file times (WarpBuild Warp Drive)
     result.restoreFileTimes =
-        (getInput('restore-file-times') || 'false').toUpperCase() === 'TRUE';
+        (getInput('restore-file-times') || 'true').toUpperCase() === 'TRUE';
     core_debug(`restore file times = ${result.restoreFileTimes}`);
     // The default self-checkout (this repository with no explicit ref) always
     // resolves to the trusted ref/commit GitHub set for the triggering event, so

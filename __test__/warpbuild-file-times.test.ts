@@ -196,11 +196,12 @@ async function startJob(
 }
 
 // The post step.
-async function endJob(): Promise<void> {
+async function endJob(jobStatus = 'success'): Promise<void> {
   await fileTimes.seal(
     work,
     savedState['fileTimesListPath'] ?? '',
-    savedState['fileTimesJobId'] ?? ''
+    savedState['fileTimesJobId'] ?? '',
+    jobStatus
   )
 }
 
@@ -796,11 +797,17 @@ describe('warpbuild file times', () => {
       const {highWater} = readJson(file)
 
       // A start script of an older version: it keeps the ids and writes no boot copy.
+      infos = []
       const job2 = await startJob(c1, {rotate: false, bootCopy})
       await endJob()
       expectUntouched(job2)
       expect(savedState).toEqual({})
-      expect(infos.join('\n')).toContain('did not change the ids')
+      // A missing boot copy is normal (a job container, an older start script): debug log only.
+      expect(infos).toEqual(
+        bootCopy === 'different'
+          ? [expect.stringContaining('did not change the ids')]
+          : []
+      )
       for (const f of [file, other]) {
         const list = readJson(f)
         expect(list.state).toBe('open')
@@ -813,6 +820,30 @@ describe('warpbuild file times', () => {
       await endJob()
       const t3 = expectNewTime(job3, allPaths(job3), [job1.after])
       expect(t3 > BigInt(highWater) * NS).toBe(true)
+    },
+    TIMEOUT
+  )
+
+  it(
+    'does a normal checkout and prints nothing with the input on and no state folder',
+    async () => {
+      // The input is on by default, so every job without a Warp Drive takes this path.
+      const c1 = commit({'a.txt': 'a', 'd/b.txt': 'b', link: {link: 'a.txt'}})
+      const missing = path.join(tempRoot, 'no-drive')
+      const env = process.env['WARPBUILD_CHECKOUT_STATE_DIR']
+      process.env['WARPBUILD_CHECKOUT_STATE_DIR'] = missing
+      let job: Job
+      try {
+        job = await startJob(c1)
+        await endJob()
+      } finally {
+        process.env['WARPBUILD_CHECKOUT_STATE_DIR'] = env
+      }
+      expectUntouched(job)
+      expect(fs.existsSync(missing)).toBe(false)
+      expect(savedState).toEqual({})
+      expect(infos).toEqual([])
+      expect(warnings).toEqual([])
     },
     TIMEOUT
   )
@@ -1087,6 +1118,35 @@ describe('warpbuild file times', () => {
       const job2 = await startJob(c1, {prepare: setValues(['tee', 'cat'])})
       await endJob()
       expectNewTime(job2, allPaths(job2), [job1.after])
+    },
+    TIMEOUT
+  )
+
+  it.each([
+    ['success', true],
+    ['failure', false],
+    ['cancelled', false],
+    ['', false]
+  ])(
+    'seals the list only when the job status is success (%j)',
+    async (jobStatus, sealed) => {
+      const c1 = commit({'a.txt': 'a', 'd/b.txt': 'b'})
+      const job1 = await startJob(c1)
+      // The build: past the second of the pass's new time.
+      await new Promise(resolve => setTimeout(resolve, 1100))
+      const buildEnd = Math.floor(Date.now() / 1000)
+      await endJob(jobStatus as string)
+      const list = readJson(listFile())
+      expect(list.state).toBe(sealed ? 'sealed' : 'open')
+      expect(list.highWater).toBeGreaterThanOrEqual(buildEnd)
+
+      const job2 = await startJob(c1)
+      if (sealed) {
+        expectKept(job2, job1, allPaths(job1))
+      } else {
+        expect(infos.join('\n')).toContain('the job did not pass')
+        expectNewTime(job2, allPaths(job2), [job1.after])
+      }
     },
     TIMEOUT
   )

@@ -83,6 +83,13 @@ interface JobState {
   jobId: string
 }
 
+// The input is on by default, and most jobs have no Warp Drive. A quiet skip is a normal case
+// like that, so it goes to the debug log only.
+interface Skip {
+  reason: string
+  quiet: boolean
+}
+
 interface Limits {
   maxTreeEntries: number
   maxListBytes: number
@@ -120,8 +127,13 @@ export async function restore(
   const progress = {touched: false, refreshed: false}
   try {
     const state = prepareJobState(reusedWorkTree)
-    if (typeof state === 'string') {
-      core.info(`WarpBuild file times skipped: ${state}`)
+    if ('reason' in state) {
+      const message = `WarpBuild file times skipped: ${state.reason}`
+      if (state.quiet) {
+        core.debug(message)
+      } else {
+        core.info(message)
+      }
       return
     }
     core.startGroup('WarpBuild: restoring file times')
@@ -150,17 +162,26 @@ export async function restore(
 }
 
 // The state folder and this job's id, or the reason to skip.
-function prepareJobState(reusedWorkTree: boolean): JobState | string {
+function prepareJobState(reusedWorkTree: boolean): JobState | Skip {
   if (process.platform !== 'linux' && process.platform !== 'darwin') {
-    return `the platform '${process.platform}' is not supported`
+    return {
+      reason: `the platform '${process.platform}' is not supported`,
+      quiet: true
+    }
   }
   if (process.env[STATE_DIR_ENV] && !process.env[BOOT_ID_FILE_ENV]) {
-    return `${STATE_DIR_ENV} is set, but ${BOOT_ID_FILE_ENV} is not`
+    return {
+      reason: `${STATE_DIR_ENV} is set, but ${BOOT_ID_FILE_ENV} is not`,
+      quiet: false
+    }
   }
   const stateDir =
     process.env[STATE_DIR_ENV] || DEFAULT_STATE_DIRS[process.platform]
   if (!isRealFolder(stateDir) || !isWritable(stateDir)) {
-    return `the state folder '${stateDir}' is not there or not writable (no Warp Drive)`
+    return {
+      reason: `the state folder '${stateDir}' is not there or not writable (no Warp Drive)`,
+      quiet: true
+    }
   }
 
   const bootIdFile =
@@ -168,10 +189,14 @@ function prepareJobState(reusedWorkTree: boolean): JobState | string {
   const jobId = readId(path.join(stateDir, 'job-id'))
   const bootId = readId(bootIdFile)
   let idProblem = ''
+  let quiet = false
   if (!jobId) {
     idProblem = `'job-id' in '${stateDir}' is missing or empty`
   } else if (!bootId) {
     idProblem = `the boot copy '${bootIdFile}' is missing or empty`
+    // Normal for a job container that sees the drive but not the boot copy, and for a start
+    // script from before kept file times.
+    quiet = true
   } else if (bootId !== jobId) {
     idProblem = `the boot copy '${bootIdFile}' does not hold the id in 'job-id'`
   }
@@ -179,11 +204,17 @@ function prepareJobState(reusedWorkTree: boolean): JobState | string {
     // The start script of this boot did not change the ids. This job can change the build
     // output, so no list on the drive may be used again.
     reopenAllLists(stateDir)
-    return `${idProblem}, so this boot did not change the ids; each list on the drive is now open`
+    return {
+      reason: `${idProblem}, so this boot did not change the ids; each list on the drive is now open`,
+      quiet
+    }
   }
 
   if (reusedWorkTree) {
-    return 'the work tree was already there, so git kept its file times'
+    return {
+      reason: 'the work tree was already there, so git kept its file times',
+      quiet: true
+    }
   }
   return {stateDir, jobId}
 }
@@ -367,7 +398,8 @@ async function restoreInner(
 export async function seal(
   workTree: string,
   listPath: string,
-  jobId: string
+  jobId: string,
+  jobStatus: string
 ): Promise<void> {
   if (!workTree || !listPath || !jobId) {
     return
@@ -384,6 +416,19 @@ export async function seal(
     if (!list || list.state !== 'open' || list.jobId !== jobId) {
       core.info(
         'WarpBuild file times: the list is not the open list of this job, so it is not sealed'
+      )
+      return
+    }
+    // A failed or cancelled job can leave a broken output, such as a make target that its recipe
+    // wrote before it failed. The list stays open, so the next job gives every path a new time.
+    // The high water moves to now, so that this new time is also later than such an output.
+    if (jobStatus !== 'success') {
+      writeList(listPath, {
+        ...list,
+        highWater: Math.max(Math.floor(Date.now() / 1000), list.highWater)
+      })
+      core.info(
+        `WarpBuild file times: the job did not pass (status '${jobStatus}'), so the list is not sealed and the next job keeps no file time`
       )
       return
     }
