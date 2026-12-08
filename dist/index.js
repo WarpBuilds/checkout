@@ -35925,6 +35925,7 @@ class GitVersion {
 
 
 
+
 // Auth header not supported before 2.9
 // Wire protocol v2 not supported before 2.18
 // sparse-checkout not [well-]supported before 2.28 (see https://github.com/actions/checkout/issues/1386)
@@ -36178,24 +36179,42 @@ class GitCommandManager {
         return output.stdout;
     }
     async lsTree(treeish, maxEntries) {
-        // Decode once at the end: a chunk can end inside a multi-byte character. Past maxEntries,
-        // drop the rest of the output, so that a huge tree costs no memory.
-        const chunks = [];
+        // Not through execGit: @actions/exec keeps all output in memory until a newline, and the
+        // output of -z has none. Past maxEntries, stop git. Decode once at the end: a chunk can
+        // end inside a multi-byte character.
+        const child = (0,external_child_process_namespaceObject.spawn)(this.gitPath, ['ls-tree', '-r', '-t', '-z', treeish], {
+            cwd: this.workingDirectory,
+            env: { ...process.env, ...this.gitEnv },
+            stdio: ['ignore', 'pipe', 'ignore']
+        });
+        let chunks = [];
         let entries = 0;
-        await this.execGit(['ls-tree', '-r', '-t', '-z', treeish], false, true, {
-            stdout: (data) => {
-                if (entries > maxEntries) {
-                    return;
-                }
-                for (let i = data.indexOf(0); i >= 0; i = data.indexOf(0, i + 1)) {
-                    entries++;
-                }
+        child.stdout.on('data', (data) => {
+            if (entries > maxEntries) {
+                return;
+            }
+            for (let i = data.indexOf(0); i >= 0; i = data.indexOf(0, i + 1)) {
+                entries++;
+            }
+            if (entries > maxEntries) {
+                chunks = [];
+                child.kill();
+            }
+            else {
                 chunks.push(data);
             }
         });
-        return entries > maxEntries
-            ? undefined
-            : Buffer.concat(chunks).toString('utf8');
+        const exitCode = await new Promise((resolve, reject) => {
+            child.on('error', reject);
+            child.on('close', resolve);
+        });
+        if (entries > maxEntries) {
+            return undefined;
+        }
+        if (exitCode !== 0) {
+            throw new Error(`The process '${this.gitPath}' failed with exit code ${exitCode}`);
+        }
+        return Buffer.concat(chunks).toString('utf8');
     }
     async remoteAdd(remoteName, remoteUrl) {
         await this.execGit(['remote', 'add', remoteName, remoteUrl]);

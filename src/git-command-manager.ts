@@ -1,5 +1,6 @@
 import * as core from '@actions/core'
 import * as exec from '@actions/exec'
+import {spawn} from 'child_process'
 import * as fs from 'fs'
 import * as fshelper from './fs-helper.js'
 import * as io from '@actions/io'
@@ -427,24 +428,43 @@ class GitCommandManager {
     treeish: string,
     maxEntries: number
   ): Promise<string | undefined> {
-    // Decode once at the end: a chunk can end inside a multi-byte character. Past maxEntries,
-    // drop the rest of the output, so that a huge tree costs no memory.
-    const chunks: Buffer[] = []
+    // Not through execGit: @actions/exec keeps all output in memory until a newline, and the
+    // output of -z has none. Past maxEntries, stop git. Decode once at the end: a chunk can
+    // end inside a multi-byte character.
+    const child = spawn(this.gitPath, ['ls-tree', '-r', '-t', '-z', treeish], {
+      cwd: this.workingDirectory,
+      env: {...process.env, ...this.gitEnv},
+      stdio: ['ignore', 'pipe', 'ignore']
+    })
+    let chunks: Buffer[] = []
     let entries = 0
-    await this.execGit(['ls-tree', '-r', '-t', '-z', treeish], false, true, {
-      stdout: (data: Buffer) => {
-        if (entries > maxEntries) {
-          return
-        }
-        for (let i = data.indexOf(0); i >= 0; i = data.indexOf(0, i + 1)) {
-          entries++
-        }
+    child.stdout.on('data', (data: Buffer) => {
+      if (entries > maxEntries) {
+        return
+      }
+      for (let i = data.indexOf(0); i >= 0; i = data.indexOf(0, i + 1)) {
+        entries++
+      }
+      if (entries > maxEntries) {
+        chunks = []
+        child.kill()
+      } else {
         chunks.push(data)
       }
     })
-    return entries > maxEntries
-      ? undefined
-      : Buffer.concat(chunks).toString('utf8')
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.on('error', reject)
+      child.on('close', resolve)
+    })
+    if (entries > maxEntries) {
+      return undefined
+    }
+    if (exitCode !== 0) {
+      throw new Error(
+        `The process '${this.gitPath}' failed with exit code ${exitCode}`
+      )
+    }
+    return Buffer.concat(chunks).toString('utf8')
   }
 
   async remoteAdd(remoteName: string, remoteUrl: string): Promise<void> {
