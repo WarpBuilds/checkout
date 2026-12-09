@@ -572,15 +572,110 @@ describe('warpbuild file times', () => {
       await endJob()
       expectKept(job2, job1, allPaths(job1))
 
-      // A link with a new target gets the new time; the targets keep theirs.
+      // A build tool reads the time of target2.txt through the link, so a new target keeps no
+      // time for any path. The job after keeps the times again.
       const job3 = await startJob(c2)
       await endJob()
-      expectNewTime(job3, ['link-in', '.'], [job2.after])
-      expectKept(job3, job1, ['target.txt', 'target2.txt', 'link-out'])
+      expectNewTime(job3, allPaths(job3), [job2.after])
+      expect(infos.join('\n')).toContain(
+        'no matching entry for the link "link-in"'
+      )
+      const job4 = await startJob(c2)
+      await endJob()
+      expectKept(job4, job3, allPaths(job3))
 
       const outsideAfter = fs.lstatSync(outside, {bigint: true})
       expect(outsideAfter.mtimeNs).toBe(outsideBefore.mtimeNs)
       expect(outsideAfter.ctimeNs).toBe(outsideBefore.ctimeNs)
+    },
+    TIMEOUT
+  )
+
+  it(
+    'keeps no time after a job changed a link, or when a file becomes a link',
+    async () => {
+      const c1 = commit({
+        'a.txt': 'a',
+        'b.txt': 'b',
+        'c.txt': 'c',
+        link: {link: 'a.txt'}
+      })
+      const c2 = commit({'c.txt': {link: 'b.txt'}})
+
+      const job1 = await startJob(c1)
+      await endJob()
+      await startJob(c1)
+      fs.rmSync(path.join(work, 'link'))
+      fs.symlinkSync('b.txt', path.join(work, 'link'))
+      await endJob()
+
+      // The output of the last job was built through the changed link.
+      infos = []
+      const job3 = await startJob(c1)
+      await endJob()
+      expect(fs.readlinkSync(path.join(work, 'link'))).toBe('a.txt')
+      expectNewTime(job3, allPaths(job3), [job1.after])
+      expect(infos.join('\n')).toContain(
+        'no matching entry for the link "link"'
+      )
+      const job4 = await startJob(c1)
+      await endJob()
+      expectKept(job4, job3, allPaths(job3))
+
+      infos = []
+      const job5 = await startJob(c2)
+      await endJob()
+      expect(fs.readlinkSync(path.join(work, 'c.txt'))).toBe('b.txt')
+      expectNewTime(job5, allPaths(job5), [job4.after])
+      expect(infos.join('\n')).toContain(
+        'no matching entry for the link "c.txt"'
+      )
+    },
+    TIMEOUT
+  )
+
+  it(
+    'keeps the times when a link is not on disk as a link (sparse checkout, core.symlinks false)',
+    async () => {
+      const c1 = commit({
+        'a/link': {link: '../b/x.txt'},
+        'b/x.txt': 'x',
+        'b/y.txt': 'y'
+      })
+
+      const sparse = {
+        prepare: () => {
+          git(work, 'sparse-checkout', 'set', '--cone', 'b')
+        }
+      }
+      const job1 = await startJob(c1, sparse)
+      await endJob()
+      expect(job1.after.has('a/link')).toBe(false)
+      infos = []
+      const job2 = await startJob(c1, sparse)
+      await endJob()
+      expectKept(job2, job1, allPaths(job1))
+      expect(infos.join('\n')).not.toContain('no time is kept')
+
+      const noLinks = {config: {'core.symlinks': 'false'}}
+      const job3 = await startJob(c1, noLinks)
+      await endJob()
+      expect(job3.after.get('a/link')?.isFile()).toBe(true)
+      infos = []
+      const job4 = await startJob(c1, noLinks)
+      await endJob()
+      // Git wrote the link as a file, so the pass leaves it with the time that git gave it.
+      const placeholder = [job4.before, job4.after].map(snap => {
+        const stats = snap.get('a/link')
+        return [stats?.mtimeNs, stats?.ctimeNs]
+      })
+      expect(placeholder[1]).toEqual(placeholder[0])
+      expectKept(
+        job4,
+        job3,
+        allPaths(job3).filter(p => p !== 'a/link')
+      )
+      expect(infos.join('\n')).not.toContain('no time is kept')
     },
     TIMEOUT
   )
@@ -874,13 +969,9 @@ describe('warpbuild file times', () => {
   it(
     'gives a new time to a path that changed its type',
     async () => {
-      const c1 = commit({x: 'file x', 'y/in.txt': 'in y', z: 'file z', k: 'k'})
-      const c2 = commit({
-        x: null,
-        'x/in.txt': 'in x',
-        y: 'file y',
-        z: {link: 'k'}
-      })
+      // A file that becomes a link keeps no time at all (see the test for links).
+      const c1 = commit({x: 'file x', 'y/in.txt': 'in y', k: 'k'})
+      const c2 = commit({x: null, 'x/in.txt': 'in x', y: 'file y'})
       const job1 = await startJob(c1)
       await endJob()
       const job2 = await startJob(c2)
@@ -888,8 +979,7 @@ describe('warpbuild file times', () => {
 
       expect(job2.after.get('x')?.isDirectory()).toBe(true)
       expect(fs.readFileSync(path.join(work, 'y'), 'utf8')).toBe('file y')
-      expect(fs.readlinkSync(path.join(work, 'z'))).toBe('k')
-      expectNewTime(job2, ['x', 'x/in.txt', 'y', 'z', '.'], [job1.after])
+      expectNewTime(job2, ['x', 'x/in.txt', 'y', '.'], [job1.after])
       expectKept(job2, job1, ['k'])
       expectCleanGit()
     },
