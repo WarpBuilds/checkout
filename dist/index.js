@@ -42096,6 +42096,10 @@ function ref_helper_select(obj, path) {
 // job changed. An old time is used only from a sealed list of the job that saved the drive, with
 // the same checkout salt. Best effort: no error reaches the caller.
 const LIST_VERSION = 1;
+// A new value makes each Warp Drive keep no time for one job, so that a drive that holds a stale
+// build output from a fixed bug builds it again. A new LIST_VERSION would also drop the high
+// water. 2: a link that points somewhere new.
+const SALT_VERSION = 2;
 const LIST_FOLDER = 'checkout-file-times';
 // Not documented for customers: let tests run before the runner writes the state folder and the
 // boot copy.
@@ -42258,7 +42262,7 @@ async function restoreInner(settings, git, { stateDir, jobId }, { maxTreeEntries
     const salt = await computeSalt(settings, git, tree);
     const { paths, subSecond } = scanWorkTree(workTree, tree);
     let old = readList(listPath, maxListBytes);
-    let notUsable = getListNotUsableReason(old, jobId, prevJobId, salt);
+    let notUsable = getListNotUsableReason(old, jobId, prevJobId, salt, paths.filter(p => p.mode === SYMLINK));
     if (old && !hasTrustedTimes(old)) {
         // This job then works as a first job.
         old = {
@@ -42492,7 +42496,7 @@ function reopenList(listPath, maxListBytes = MAX_LIST_BYTES) {
         }
     }
 }
-function getListNotUsableReason(list, jobId, prevJobId, salt) {
+function getListNotUsableReason(list, jobId, prevJobId, salt, links) {
     if (!list) {
         return 'there is no readable list from the last job';
     }
@@ -42503,10 +42507,22 @@ function getListNotUsableReason(list, jobId, prevJobId, salt) {
         return 'the list is not from the job that saved this Warp Drive';
     }
     if (list.salt !== salt) {
-        return 'the checkout settings are not the same as in the last job';
+        return "the checkout settings or this action's version are not the same as in the last job";
     }
     if (getNewestTime(list) * 1000 > Date.now()) {
         return 'the list has a time that is later than now';
+    }
+    // Build tools read the time of the file that a link points to. When only the link changed, that
+    // file keeps its old time, and the tool does not see the change.
+    const link = links.find(e => {
+        const entry = Object.hasOwn(list.entries, e.path)
+            ? list.entries[e.path]
+            : undefined;
+        return entry?.[0] !== SYMLINK || entry[1] !== e.oid;
+    });
+    if (link) {
+        // JSON, so that a newline in the name cannot start a new line of the log.
+        return `the list of the last job has no matching entry for the link ${JSON.stringify(link.path)}, and build tools read the time of the file that a link points to`;
     }
     return null;
 }
@@ -42530,6 +42546,7 @@ async function computeSalt(settings, git, tree) {
         .map(e => `${e.mode} ${e.oid} ${e.path}`);
     return sha256(JSON.stringify({
         version: LIST_VERSION,
+        saltVersion: SALT_VERSION,
         platform: process.platform,
         arch: process.arch,
         workTree: settings.repositoryPath,

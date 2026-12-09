@@ -57,6 +57,9 @@ This is on by default. To turn it off, set `restore-file-times: false`:
 - The first job builds everything, because there is no list yet.
 - After a job that failed or was cancelled, the next job keeps no file time and builds everything,
   as with a plain checkout.
+- When a symbolic link is new or points somewhere else than in the last job, the job keeps no file
+  time. Build tools read the time of the file that a link points to, and that file can be one that
+  did not change.
 - With kept times, a build in CI behaves like a build in a work tree that stays between jobs (a
   self-hosted runner, or a developer machine). The limits of the build tool for that case apply here
   too.
