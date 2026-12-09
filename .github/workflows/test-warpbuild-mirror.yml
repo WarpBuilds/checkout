@@ -6,10 +6,12 @@ name: Test WarpBuild mirror
 # actions/checkout.
 #
 # Push only: a pull_request job may restore from the mirror but never write it, so it could not
-# fill the cache that "verify" expects.
+# fill the cache that "verify" expects. Branches only: for a tag the mirror keeps no shallow
+# snapshot, so "verify" at depth 1 could not be seeded.
 
 on:
   push:
+    branches: ['**']
 
 permissions:
   contents: read
